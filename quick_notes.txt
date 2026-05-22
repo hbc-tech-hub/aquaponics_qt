@@ -1,0 +1,4 @@
+cd ~/projects/aquaponics_system
+source .venv/bin/activate
+export DISPLAY=:0
+python aquaponics_qt_ui.py

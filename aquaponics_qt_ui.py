@@ -1,0 +1,3473 @@
+﻿# -*- coding: utf-8 -*-
+import argparse
+import base64
+import glob
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import math
+import os
+import re
+import secrets
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import wave
+from datetime import datetime
+from urllib.parse import parse_qs, urlparse
+
+try:
+    import audioop
+except Exception:
+    audioop = None
+
+import minimalmodbus
+import serial
+try:
+    import RPi.GPIO as GPIO
+except Exception:
+    GPIO = None
+try:
+    import lgpio
+except Exception:
+    lgpio = None
+from PyQt5.QtCore import QObject, QPointF, QProcess, QSize, Qt, QThread, QTimer, pyqtSignal
+from PyQt5.QtGui import QColor, QFont, QIcon, QImage, QPainter, QPen, QPixmap
+from PyQt5.QtWidgets import (
+    QApplication,
+    QButtonGroup,
+    QFrame,
+    QGridLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMenu,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
+try:
+    import psutil
+except Exception:
+    psutil = None
+try:
+    import requests
+except Exception:
+    requests = None
+try:
+    import speech_recognition as sr
+except Exception as exc:
+    sr = None
+    SR_IMPORT_ERROR = exc
+else:
+    SR_IMPORT_ERROR = None
+try:
+    import dashscope
+    from dashscope.audio.asr import Recognition
+except Exception as exc:
+    dashscope = None
+    Recognition = None
+    DASHSCOPE_IMPORT_ERROR = exc
+else:
+    DASHSCOPE_IMPORT_ERROR = None
+vosk = None
+VOSK_IMPORT_ERROR = None
+try:
+    import cv2
+except Exception:
+    cv2 = None
+
+
+def load_project_env():
+    env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+    if not os.path.exists(env_path):
+        return
+    try:
+        with open(env_path, "r", encoding="utf-8") as f:
+            for raw_line in f:
+                line = raw_line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("export "):
+                    line = line[7:].strip()
+                if "=" not in line:
+                    continue
+                key, value = line.split("=", 1)
+                key = key.strip()
+                value = value.strip()
+                if value and value[0] not in {"'", '"'}:
+                    value = value.split(" #", 1)[0].strip()
+                value = value.strip("'\"")
+                if key and key not in os.environ:
+                    os.environ[key] = value
+    except Exception:
+        pass
+
+
+load_project_env()
+
+
+# Device configuration
+LEVEL_PORT = os.getenv("AQUA_LEVEL_PORT", "").strip()
+TEMP_PORT = os.getenv("AQUA_TEMP_PORT", "").strip()
+RELAY_PORT = os.getenv("AQUA_RELAY_PORT", "/dev/ttyAMA5").strip()
+
+LEVEL_ADDR = 1
+TEMP_ADDR = 1
+RELAY_ADDR = 1
+
+FLOW_PIN = 23
+RELAY_CHANNEL_MIN = 1
+RELAY_CHANNEL_MAX = 8
+RELAY_ACTIVE_HIGH = False
+# True means relay COM is wired to NC contact.
+# In this case, user-level ON/OFF semantics are inverted at contact side.
+RELAY_CONTACT_NC = True
+FLOW_PULSES_PER_LPM = 6.6
+FLOW_DEBOUNCE_SEC = 0.0005
+FLOW_EDGE = os.getenv("AQUA_FLOW_EDGE", "rising").strip().lower()
+FLOW_PULL_UP = os.getenv("AQUA_FLOW_PULL_UP", "1").strip().lower() not in {"0", "false", "no", "off"}
+FLOW_METHOD = os.getenv("AQUA_FLOW_METHOD", "poll").strip().lower()
+FLOW_POLL_INTERVAL_SEC = float(os.getenv("AQUA_FLOW_POLL_INTERVAL_SEC", "0.002"))
+CAMERA_WIDTH = int(os.getenv("AQUA_CAMERA_WIDTH", "640"))
+CAMERA_HEIGHT = int(os.getenv("AQUA_CAMERA_HEIGHT", "480"))
+CAMERA_FPS = int(os.getenv("AQUA_CAMERA_FPS", "15"))
+LOGO_CANDIDATES = [
+    "logo.png",
+    "assets/logo.png",
+    "aquaponics_logo.png",
+]
+VOICE_WAKEUP_CANDIDATES = [
+    "voice_wakeup.wav",
+    "assets/voice_wakeup.wav",
+    "voice_wakeup.mp3",
+    "assets/voice_wakeup.mp3",
+]
+STARTUP_MUSIC_CANDIDATES = [
+    "boot_music.wav",
+    "boot_music.mp3",
+    "boot_music.ogg",
+    "boot.wav",
+    "boot.mp3",
+    "boot.ogg",
+    "assets/boot_music.wav",
+    "assets/boot_music.mp3",
+    "assets/boot_music.ogg",
+    "assets/boot.wav",
+    "assets/boot.mp3",
+    "assets/boot.ogg",
+]
+VOSK_MODEL_CANDIDATES = [
+    "vosk-model-small-cn-0.22",
+    "models/vosk-model-small-cn-0.22",
+    "model/vosk-model-small-cn-0.22",
+    "vosk-model-cn-0.22",
+    "models/vosk-model-cn-0.22",
+]
+DEFAULT_QWEN_BASE_URL = "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
+DEFAULT_QWEN_MODEL = "qwen3.6-plus"
+UI_CONFIG_NAME = "ui_config.json"
+
+
+def _dedupe_existing_ports(paths):
+    seen = set()
+    ports = []
+    for path in paths:
+        if not path or not os.path.exists(path):
+            continue
+        real = os.path.realpath(path)
+        if real in seen:
+            continue
+        seen.add(real)
+        ports.append(path)
+    return ports
+
+
+def list_modbus_ports(include_uart=False):
+    ports = []
+    ports.extend(sorted(glob.glob("/dev/serial/by-path/*")))
+    ports.extend(sorted(glob.glob("/dev/serial/by-id/*")))
+    ports.extend(sorted(glob.glob("/dev/ttyUSB*")))
+    ports.extend(sorted(glob.glob("/dev/ttyACM*")))
+    if include_uart:
+        ports.extend(["/dev/serial0", "/dev/serial1"])
+        ports.extend(sorted(glob.glob("/dev/ttyAMA*")))
+        ports.extend(sorted(glob.glob("/dev/ttyS*")))
+    return _dedupe_existing_ports(ports)
+
+
+def _make_modbus_instrument(port, address, timeout=1.0):
+    sensor = minimalmodbus.Instrument(port, address)
+    sensor.mode = minimalmodbus.MODE_RTU
+    sensor.serial.baudrate = 9600
+    sensor.serial.bytesize = 8
+    sensor.serial.parity = serial.PARITY_NONE
+    sensor.serial.stopbits = 1
+    sensor.serial.timeout = timeout
+    sensor.debug = False
+    sensor.clear_buffers_before_each_transaction = True
+    sensor.close_port_after_each_call = True
+    return sensor
+
+
+def _close_modbus_port(device):
+    try:
+        device.serial.close()
+    except Exception:
+        pass
+
+
+def _log_startup_audio(text):
+    try:
+        base = os.path.dirname(os.path.abspath(__file__))
+        log_dir = os.path.join(base, "logs")
+        os.makedirs(log_dir, exist_ok=True)
+        with open(os.path.join(log_dir, "startup_audio.log"), "a", encoding="utf-8") as f:
+            f.write(f"[{datetime.now().strftime('%F %T')}] {text}\n")
+    except Exception:
+        pass
+
+
+def _find_audio_file(candidates):
+    base = os.path.dirname(os.path.abspath(__file__))
+    for rel in candidates:
+        path = os.path.join(base, rel)
+        if os.path.exists(path):
+            return path
+    return None
+
+
+def _preferred_audio_device():
+    audio_device = os.getenv("AQUA_AUDIO_DEVICE", "").strip()
+    if audio_device:
+        return audio_device
+    if not shutil.which("aplay"):
+        return ""
+    try:
+        out = subprocess.check_output(["aplay", "-l"], stderr=subprocess.DEVNULL, text=True)
+    except Exception:
+        return ""
+    matches = re.findall(r"card\s+(\d+):\s+(.+?),\s+device\s+(\d+):", out)
+    for card, name, dev in matches:
+        lname = name.lower()
+        if "usb" in lname or "device" in lname or "audio" in lname:
+            for control in ("Master", "Speaker", "PCM"):
+                try:
+                    subprocess.run(
+                        ["amixer", "-c", card, "sset", control, "95%", "unmute"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=2,
+                    )
+                except Exception:
+                    pass
+            return f"plughw:{card},{dev}"
+    if matches:
+        card, _, dev = matches[0]
+        return f"plughw:{card},{dev}"
+    return ""
+
+
+def _audio_play_commands(path, audio_device=""):
+    ext = os.path.splitext(path)[1].lower()
+    commands = []
+    if ext == ".wav" and shutil.which("aplay"):
+        if audio_device:
+            commands.append(["aplay", "-D", audio_device, path])
+        commands.append(["aplay", path])
+    if shutil.which("mpg123"):
+        commands.append(["mpg123", "-q", path])
+        if audio_device:
+            commands.append(["mpg123", "-q", "-o", "alsa", "-a", audio_device, path])
+    if shutil.which("paplay"):
+        commands.append(["paplay", path])
+    if shutil.which("ffplay"):
+        commands.append(["ffplay", "-nodisp", "-autoexit", "-loglevel", "error", path])
+    if shutil.which("cvlc"):
+        commands.append(["cvlc", "--play-and-exit", path])
+    return commands
+
+
+def _pcm_rms(fragment, sample_width):
+    if audioop is not None:
+        return audioop.rms(fragment, sample_width)
+    if not fragment or sample_width <= 0:
+        return 0
+    count = len(fragment) // sample_width
+    if count <= 0:
+        return 0
+    total = 0
+    for i in range(count):
+        chunk = fragment[i * sample_width : (i + 1) * sample_width]
+        value = int.from_bytes(chunk, byteorder="little", signed=True)
+        total += value * value
+    return int(math.sqrt(total / count))
+
+
+def play_audio_file(path, timeout=8):
+    if not path or not os.path.exists(path):
+        return False
+    audio_device = _preferred_audio_device()
+    for cmd in _audio_play_commands(path, audio_device):
+        try:
+            result = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout)
+            if result.returncode == 0:
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def play_startup_music_async():
+    if os.getenv("AQUA_BOOT_MUSIC_PLAYED", "").strip() == "1":
+        return
+    music_file = _find_audio_file(STARTUP_MUSIC_CANDIDATES)
+    if not music_file:
+        _log_startup_audio("boot music file not found.")
+        return
+
+    def worker():
+        _log_startup_audio(f"startup music file: {music_file}")
+        if play_audio_file(music_file, timeout=12):
+            _log_startup_audio("startup music played.")
+        else:
+            _log_startup_audio("no available audio player or playback failed.")
+
+    threading.Thread(target=worker, daemon=True).start()
+
+
+def _read_level_from_port(port):
+    sensor = _make_modbus_instrument(port, LEVEL_ADDR, timeout=0.45)
+    try:
+        raw = sensor.read_register(4, 0, 3, True)
+        decimal = sensor.read_register(3, 0, 3, False)
+        if decimal < 0 or decimal > 4:
+            raise ValueError(f"invalid decimal={decimal}")
+        return raw / (10 ** decimal)
+    finally:
+        _close_modbus_port(sensor)
+
+
+def _read_temp_from_port(port):
+    sensor = _make_modbus_instrument(port, TEMP_ADDR, timeout=0.45)
+    try:
+        return sensor.read_register(0, 1, 3, True)
+    finally:
+        _close_modbus_port(sensor)
+
+
+def detect_level_port(candidates=None):
+    if LEVEL_PORT and os.path.exists(LEVEL_PORT):
+        return LEVEL_PORT, _read_level_from_port(LEVEL_PORT)
+    candidates = candidates or list_modbus_ports()
+    best = None
+    for port in candidates:
+        try:
+            value = _read_level_from_port(port)
+        except Exception:
+            continue
+        score = 10
+        if 0 <= value <= 20:
+            score += 20
+        if best is None or score > best[0]:
+            best = (score, port, value)
+    if best is None:
+        raise RuntimeError("未发现可读取的液位 Modbus USB 串口")
+    return best[1], best[2]
+
+
+def detect_temp_port(candidates=None, prefer_not=None):
+    if TEMP_PORT and os.path.exists(TEMP_PORT):
+        return TEMP_PORT, _read_temp_from_port(TEMP_PORT)
+    candidates = candidates or list_modbus_ports()
+    best = None
+    prefer_real = os.path.realpath(prefer_not) if prefer_not else None
+    for port in candidates:
+        try:
+            value = _read_temp_from_port(port)
+        except Exception:
+            continue
+        score = 10
+        if -10 <= value <= 80:
+            score += 10
+        if 5 <= value <= 45:
+            score += 20
+        if prefer_real and os.path.realpath(port) != prefer_real:
+            score += 30
+        if best is None or score > best[0]:
+            best = (score, port, value)
+    if best is None:
+        raise RuntimeError("未发现可读取的水温 Modbus USB 串口")
+    return best[1], best[2]
+
+
+def resolve_relay_port(used_ports=None):
+    if RELAY_PORT and os.path.exists(RELAY_PORT):
+        return RELAY_PORT
+    env_port = os.getenv("AQUA_RELAY_PORT", "").strip()
+    if env_port:
+        raise RuntimeError(f"继电器串口不存在：{env_port}")
+    used_real = {os.path.realpath(p) for p in (used_ports or []) if p}
+    candidates = list_modbus_ports(include_uart=True)
+    for port in candidates:
+        if os.path.realpath(port) in used_real:
+            continue
+        basename = os.path.basename(port)
+        if basename.startswith(("ttyAMA", "ttyS", "serial")):
+            return port
+    found = ", ".join(candidates) if candidates else "无"
+    raise RuntimeError(f"未发现继电器串口；已发现串口：{found}；请在 .env 设置 AQUA_RELAY_PORT=/dev/实际串口")
+
+
+TXT = {
+    "window_title": "\u9c7c\u83dc\u5171\u751f\u63a7\u5236\u9762\u677f",
+    "header_title": "\u9c7c\u83dc\u5171\u751f\u8fd0\u884c\u9762\u677f",
+    "group_nav": "\u9875\u9762\u5bfc\u822a",
+    "menu_home": "\u4e3b\u9875",
+    "menu_device": "\u8bbe\u5907\u63a7\u5236",
+    "menu_ai": "AI\u52a9\u624b",
+    "menu_log": "\u8fd0\u884c\u65e5\u5fd7",
+    "menu_data": "\u67e5\u770b\u6570\u636e",
+    "menu_camera": "\u6444\u50cf\u5934\u753b\u9762",
+    "menu_setting": "\u8bbe\u7f6e",
+    "menu_trend": "\u53c2\u6570\u8d8b\u52bf",
+    "important": "\u91cd\u8981\u63d0\u793a",
+    "device_status": "\u8bbe\u5907\u72b6\u6001",
+    "relay_control": "\u7ee7\u7535\u5668\u63a7\u5236\uff088\u8def\uff09",
+    "log_title": "\u8fd0\u884c\u65e5\u5fd7",
+    "ai_text_title": "AI\u6587\u5b57\u4ea4\u4e92",
+    "ai_input_placeholder": "\u8f93\u5165\u8981\u95eeAI\u7684\u95ee\u9898",
+    "ai_send": "\u53d1\u9001",
+    "ai_with_camera": "\u9644\u5e26\u6444\u50cf\u5934",
+    "ai_with_search": "\u8054\u7f51\u641c\u7d22",
+    "ai_answer_wait": "\u6b63\u5728\u8bf7\u6c42\u5343\u95ee...",
+    "ai_answer_empty": "\u8bf7\u5148\u8f93\u5165\u95ee\u9898",
+    "ai_answer_no_provider": "AI API\u672a\u914d\u7f6e\uff0c\u8bf7\u68c0\u67e5AQUA_LLM_API_KEY",
+    "camera_title": "\u6444\u50cf\u5934\u753b\u9762\uff08\u4fdd\u7559\uff09",
+    "camera_wait": "\u5f53\u524d\u6444\u50cf\u5934\u672a\u63a5\u5165",
+    "setting_title": "\u8bbe\u7f6e",
+    "setting_home_title": "\u4e3b\u9875\u6807\u9898",
+    "setting_home_title_hint": "\u5728\u8fd9\u91cc\u81ea\u5b9a\u4e49\u4e3b\u9875\u9876\u90e8\u6807\u9898",
+    "save": "\u4fdd\u5b58",
+    "save_ok": "\u4fdd\u5b58\u6210\u529f",
+    "save_fail": "\u4fdd\u5b58\u5931\u8d25",
+    "data_title": "\u67e5\u770b\u6570\u636e",
+    "data_refresh": "\u5237\u65b0\u6570\u636e",
+    "data_clear": "\u4e00\u952e\u6e05\u7406\u6570\u636e\u5e93",
+    "data_clear_confirm": "\u786e\u8ba4\u6e05\u7a7a\u672c\u5730\u6570\u636e\u5e93\u5417\uff1f\u8fd9\u4e2a\u64cd\u4f5c\u4e0d\u53ef\u6062\u590d\u3002",
+    "data_empty": "\u5f53\u524d\u6570\u636e\u5e93\u65e0\u6570\u636e",
+    "sys_title": "\u7cfb\u7edf\u72b6\u6001",
+    "net_status": "\u7f51\u7edc\u8fde\u63a5\uff1a",
+    "wifi_name": "WiFi\u540d\u79f0\uff1a",
+    "signal_strength": "\u4fe1\u53f7\u5f3a\u5ea6\uff1a",
+    "cpu_usage": "CPU\u5360\u7528\uff1a",
+    "mem_used": "\u5185\u5b58\u5df2\u7528\uff1a",
+    "mem_free": "\u5185\u5b58\u5269\u4f59\uff1a",
+    "tf_storage": "TF\u5361\u5b58\u50a8\uff1a",
+    "camera_status": "\u6444\u50cf\u5934\u72b6\u6001\uff1a",
+    "unknown": "\u672a\u77e5",
+    "connected": "\u5df2\u8fde\u63a5",
+    "disconnected": "\u672a\u8fde\u63a5",
+    "start": "\u5f00\u59cb\u91c7\u96c6",
+    "stop": "\u505c\u6b62\u91c7\u96c6",
+    "all_off": "\u5168\u90e8\u5173\u95ed",
+    "last_update": "\u6700\u540e\u66f4\u65b0\uff1a",
+    "online": "\u5728\u7ebf",
+    "init_failed": "\u521d\u59cb\u5316\u5931\u8d25",
+    "ok": "\u6b63\u5e38",
+    "err": "\u9519\u8bef",
+    "off": "\u5173\u95ed",
+    "on": "\u5f00\u542f",
+    "not_init": "\u672a\u521d\u59cb\u5316",
+    "hint": "\u70b9\u51fb\u67e5\u770b\u5b9e\u65f6\u8d8b\u52bf",
+    "voice_title": "AI\u8bed\u97f3\u4ea4\u4e92\u4e2d...",
+    "voice_idle": "\u6b63\u5728\u7b49\u5f85\u8bed\u97f3\uff0c\u70b9\u51fb\u4efb\u610f\u5904\u9000\u51fa",
+    "voice_listening": "\u6b63\u5728\u5f55\u97f3\u8bc6\u522b...",
+    "voice_no_engine": "\u672a\u5b89\u88c5 SpeechRecognition\uff0c\u8bed\u97f3\u901a\u9053\u672a\u542f\u7528",
+    "voice_no_command": "\u672a\u8bc6\u522b\u5230\u53ef\u6267\u884c\u6307\u4ee4",
+    "voice_wakeup": "\u6709\u4ec0\u4e48\u53ef\u4ee5\u5e2e\u60a8\uff1f",
+    "voice_thinking": "\u6b63\u5728\u601d\u8003\u56de\u7b54...",
+    "voice_answered": "\u5df2\u4e3a\u60a8\u56de\u7b54",
+    "voice_cmd_exec": "\u6b63\u5728\u6267\u884c\u6307\u4ee4",
+    "voice_engine_hint": "\u8bf7\u8fd0\u884c install_voice_deps.sh \u5b89\u88c5 SpeechRecognition/PyAudio\uff0c\u5e76\u68c0\u67e5 USB \u9ea6\u514b\u98ce",
+    "trend_wait": "\u6570\u636e\u4e0d\u8db3\uff0c\u7b49\u5f85\u66f4\u65b0...",
+    "trend_hint": "\u9009\u62e9\u65f6\u95f4\u7a97\u53e3\uff0c\u56fe\u8868\u6309\u79d2\u5237\u65b0",
+    "trend_10m": "10 \u5206\u949f",
+    "trend_1h": "1 \u5c0f\u65f6",
+    "trend_1d": "1 \u5929",
+    "trend_title_suffix": "\u8d8b\u52bf\u6298\u7ebf\u56fe",
+    "relay_err": "\u7ee7\u7535\u5668\u9519\u8bef",
+    "relay_not_init": "\u7ee7\u7535\u5668\u672a\u521d\u59cb\u5316",
+    "tip": "\u63d0\u793a",
+    "part_fail": "\u90e8\u5206\u901a\u9053\u5173\u95ed\u5931\u8d25",
+    "failed_list": "\u4ee5\u4e0b\u901a\u9053\u5173\u95ed\u5931\u8d25",
+    "all_off_ok": "\u5168\u90e8\u7ee7\u7535\u5668\u5df2\u5173\u95ed",
+    "already_running": "\u91c7\u96c6\u5df2\u5728\u8fd0\u884c",
+    "started": "\u5f00\u59cb\u91c7\u96c6",
+    "stopped": "\u505c\u6b62\u91c7\u96c6",
+    "read_level_fail": "\u6db2\u4f4d\u8bfb\u53d6\u5931\u8d25",
+    "read_temp_fail": "\u6c34\u6e29\u8bfb\u53d6\u5931\u8d25",
+    "read_flow_fail": "\u6d41\u901f\u8bfb\u53d6\u5931\u8d25",
+    "flow_init_ok": "\u6d41\u901f\u4f20\u611f\u5668\u521d\u59cb\u5316\u6210\u529f",
+    "flow_init_fail": "\u6d41\u901f\u4f20\u611f\u5668\u521d\u59cb\u5316\u5931\u8d25",
+    "level_init_ok": "\u6db2\u4f4d\u4f20\u611f\u5668\u521d\u59cb\u5316\u6210\u529f",
+    "level_init_fail": "\u6db2\u4f4d\u4f20\u611f\u5668\u521d\u59cb\u5316\u5931\u8d25",
+    "temp_init_ok": "\u6c34\u6e29\u4f20\u611f\u5668\u521d\u59cb\u5316\u6210\u529f",
+    "temp_init_fail": "\u6c34\u6e29\u4f20\u611f\u5668\u521d\u59cb\u5316\u5931\u8d25",
+    "relay_init_ok": "\u7ee7\u7535\u5668\u521d\u59cb\u5316\u6210\u529f",
+    "relay_init_fail": "\u7ee7\u7535\u5668\u521d\u59cb\u5316\u5931\u8d25",
+    "addr": "\u5730\u5740",
+    "acc": "\u7d2f\u8ba1\u4e2d",
+    "home_btn": "Home",
+    "db_path": "\u6570\u636e\u5e93\u8def\u5f84\uff1a",
+    "ports": "\u4e32\u53e3\uff1a",
+    "ui_desc": "\u9c7c\u83dc\u5171\u751f Qt \u89e6\u5c4f\u754c\u9762",
+    "fullscreen_help": "\u5168\u5c4f\u542f\u52a8\uff08\u6811\u8393\u6d3e\u89e6\u5c4f\u63a8\u8350\uff09",
+}
+
+
+PAGE_HOME = 0
+PAGE_DEVICE = 1
+PAGE_AI = 2
+PAGE_LOG = 3
+PAGE_DATA = 4
+PAGE_CAMERA = 5
+PAGE_SETTING = 6
+PAGE_TREND = 7
+
+
+flow_frequency = 0
+flow_total_liters = 0.0
+flow_lock = threading.Lock()
+gpio_handle = None
+flow_cb = None
+flow_backend = None
+flow_poll_thread = None
+flow_poll_stop = None
+last_pulse_time = 0.0
+
+
+def flow_callback_rpi(channel):
+    global flow_frequency, last_pulse_time
+    now = time.time()
+    with flow_lock:
+        if now - last_pulse_time > FLOW_DEBOUNCE_SEC:
+            flow_frequency += 1
+            last_pulse_time = now
+
+
+def flow_callback_lgpio(chip, gpio, level, timestamp):
+    global flow_frequency, last_pulse_time
+    # lgpio timestamp is typically nanoseconds; use it for stable debounce.
+    if timestamp and timestamp > 1_000_000:
+        now = timestamp / 1_000_000_000.0
+    else:
+        now = time.time()
+    with flow_lock:
+        if now - last_pulse_time > FLOW_DEBOUNCE_SEC:
+            flow_frequency += 1
+            last_pulse_time = now
+
+
+def _rpi_flow_edge():
+    if FLOW_EDGE in {"falling", "down"}:
+        return GPIO.FALLING
+    if FLOW_EDGE in {"both", "both_edges", "all"}:
+        return GPIO.BOTH
+    return GPIO.RISING
+
+
+def _lgpio_flow_edge():
+    if FLOW_EDGE in {"falling", "down"}:
+        return lgpio.FALLING_EDGE
+    if FLOW_EDGE in {"both", "both_edges", "all"}:
+        return lgpio.BOTH_EDGES
+    return lgpio.RISING_EDGE
+
+
+def _flow_edge_matches(prev_level, current_level):
+    if prev_level == current_level:
+        return False
+    if FLOW_EDGE in {"falling", "down"}:
+        return prev_level == 1 and current_level == 0
+    if FLOW_EDGE in {"both", "both_edges", "all"}:
+        return True
+    return prev_level == 0 and current_level == 1
+
+
+def _count_flow_pulse():
+    global flow_frequency, last_pulse_time
+    now = time.time()
+    with flow_lock:
+        if now - last_pulse_time > FLOW_DEBOUNCE_SEC:
+            flow_frequency += 1
+            last_pulse_time = now
+
+
+def flow_poll_loop(handle, stop_event):
+    try:
+        prev = lgpio.gpio_read(handle, FLOW_PIN)
+    except Exception:
+        return
+    while not stop_event.is_set():
+        try:
+            current = lgpio.gpio_read(handle, FLOW_PIN)
+        except Exception:
+            break
+        if _flow_edge_matches(prev, current):
+            _count_flow_pulse()
+        prev = current
+        time.sleep(FLOW_POLL_INTERVAL_SEC)
+
+
+def setup_flow_sensor():
+    global gpio_handle, flow_cb, flow_backend, flow_poll_thread, flow_poll_stop
+    if flow_backend is not None:
+        return
+
+    if lgpio is not None and FLOW_METHOD in {"poll", "polling"}:
+        gpio_handle = lgpio.gpiochip_open(0)
+        try:
+            flags = lgpio.SET_PULL_UP if FLOW_PULL_UP else 0
+            lgpio.gpio_claim_input(gpio_handle, FLOW_PIN, flags)
+        except Exception:
+            lgpio.gpio_claim_input(gpio_handle, FLOW_PIN)
+        flow_poll_stop = threading.Event()
+        flow_poll_thread = threading.Thread(
+            target=flow_poll_loop,
+            args=(gpio_handle, flow_poll_stop),
+            daemon=True,
+        )
+        flow_poll_thread.start()
+        flow_backend = "lgpio-poll"
+        return
+
+    # Prefer RPi.GPIO because user's validated test uses it.
+    if GPIO is not None:
+        try:
+            GPIO.setmode(GPIO.BCM)
+            pull = GPIO.PUD_UP if FLOW_PULL_UP else GPIO.PUD_OFF
+            GPIO.setup(FLOW_PIN, GPIO.IN, pull_up_down=pull)
+            GPIO.add_event_detect(
+                FLOW_PIN,
+                _rpi_flow_edge(),
+                callback=flow_callback_rpi,
+                bouncetime=1,
+            )
+            flow_backend = "rpi"
+            return
+        except Exception:
+            try:
+                GPIO.cleanup()
+            except Exception:
+                pass
+
+    # Fallback: lgpio
+    if lgpio is None:
+        raise RuntimeError("RPi.GPIO and lgpio are both unavailable")
+    gpio_handle = lgpio.gpiochip_open(0)
+    try:
+        flags = lgpio.SET_PULL_UP if FLOW_PULL_UP else 0
+        lgpio.gpio_claim_input(gpio_handle, FLOW_PIN, flags)
+    except Exception:
+        lgpio.gpio_claim_input(gpio_handle, FLOW_PIN)
+    flow_cb = lgpio.callback(gpio_handle, FLOW_PIN, _lgpio_flow_edge(), flow_callback_lgpio)
+    flow_backend = "lgpio"
+
+
+def cleanup_flow_sensor():
+    global gpio_handle, flow_cb, flow_backend, flow_poll_thread, flow_poll_stop
+    if flow_poll_stop is not None:
+        try:
+            flow_poll_stop.set()
+        except Exception:
+            pass
+    if flow_poll_thread is not None:
+        try:
+            flow_poll_thread.join(timeout=1.0)
+        except Exception:
+            pass
+    flow_poll_thread = None
+    flow_poll_stop = None
+
+    if flow_backend == "rpi" and GPIO is not None:
+        try:
+            GPIO.remove_event_detect(FLOW_PIN)
+        except Exception:
+            pass
+        try:
+            GPIO.cleanup()
+        except Exception:
+            pass
+        flow_backend = None
+        return
+
+    if lgpio is not None:
+        try:
+            if flow_cb is not None:
+                flow_cb.cancel()
+        except Exception:
+            pass
+        flow_cb = None
+        try:
+            if gpio_handle is not None:
+                lgpio.gpiochip_close(gpio_handle)
+        except Exception:
+            pass
+        gpio_handle = None
+    flow_backend = None
+
+
+def read_flow(elapsed_sec):
+    global flow_frequency, flow_total_liters
+    with flow_lock:
+        pulse_count = flow_frequency
+        flow_frequency = 0
+    elapsed = max(elapsed_sec, 1e-6)
+    frequency_hz = pulse_count / elapsed
+    flow_l_min = frequency_hz / FLOW_PULSES_PER_LPM
+    liters_this_interval = flow_l_min * (elapsed / 60.0)
+    flow_total_liters += liters_this_interval
+    return flow_l_min, flow_total_liters
+
+
+def create_level_sensor():
+    global LEVEL_PORT
+    if not LEVEL_PORT:
+        LEVEL_PORT, _ = detect_level_port()
+    return _make_modbus_instrument(LEVEL_PORT, LEVEL_ADDR)
+
+
+def read_level(sensor):
+    raw = sensor.read_register(4, 0, 3, True)
+    decimal = sensor.read_register(3, 0, 3, False)
+    return raw / (10 ** decimal)
+
+
+def create_temp_sensor():
+    global TEMP_PORT
+    if not TEMP_PORT:
+        TEMP_PORT, _ = detect_temp_port(prefer_not=LEVEL_PORT)
+    return _make_modbus_instrument(TEMP_PORT, TEMP_ADDR)
+
+
+def read_temperature(sensor):
+    return sensor.read_register(0, 1, 3, True)
+
+
+def create_relay():
+    global RELAY_PORT
+    RELAY_PORT = resolve_relay_port([LEVEL_PORT, TEMP_PORT])
+    return _make_modbus_instrument(RELAY_PORT, RELAY_ADDR)
+
+
+def _relay_coil_addr(channel: int) -> int:
+    if not (RELAY_CHANNEL_MIN <= channel <= RELAY_CHANNEL_MAX):
+        raise ValueError("\u7ee7\u7535\u5668\u901a\u9053\u5fc5\u987b\u5728 1~8 \u4e4b\u95f4")
+    return channel - 1
+
+
+def relay_set(relay, channel: int, state: bool):
+    coil_addr = _relay_coil_addr(channel)
+    # state: user-facing logical state (ON/OFF of contact output).
+    # If wired to NC, logical state is inverted relative to coil energized state.
+    coil_state = (not state) if RELAY_CONTACT_NC else state
+    value = 1 if coil_state else 0
+    if not RELAY_ACTIVE_HIGH:
+        value = 0 if coil_state else 1
+    relay.write_bit(coil_addr, value, functioncode=5)
+
+
+def relay_off(relay, channel: int):
+    relay_set(relay, channel, False)
+
+
+class DataStore:
+    def __init__(self, db_path):
+        self.db_path = db_path
+        self.lock = threading.Lock()
+        self.conn = None
+        self._open_connection()
+        self._ensure_schema()
+
+    def _open_connection(self):
+        self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        # Better resilience on Pi if power is unstable.
+        self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.execute("PRAGMA synchronous=NORMAL")
+
+    def _ensure_schema(self):
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS readings (
+                ts INTEGER PRIMARY KEY,
+                level REAL,
+                temp REAL,
+                flow REAL,
+                total_flow REAL
+            )
+            """
+        )
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_readings_ts ON readings(ts)")
+        self.conn.commit()
+
+    @staticmethod
+    def _is_malformed_error(exc: Exception) -> bool:
+        msg = str(exc).lower()
+        return ("malformed" in msg) or ("disk image is malformed" in msg)
+
+    def _recover_database(self):
+        try:
+            if self.conn is not None:
+                self.conn.close()
+        except Exception:
+            pass
+
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        bad_path = f"{self.db_path}.bad_{ts}"
+        try:
+            if os.path.exists(self.db_path):
+                os.replace(self.db_path, bad_path)
+        except Exception:
+            # If rename fails, try removing so we can recreate.
+            try:
+                if os.path.exists(self.db_path):
+                    os.remove(self.db_path)
+            except Exception:
+                pass
+
+        self._open_connection()
+        self._ensure_schema()
+
+    def insert(self, ts, level, temp, flow, total_flow):
+        with self.lock:
+            try:
+                self.conn.execute(
+                    "INSERT OR REPLACE INTO readings (ts, level, temp, flow, total_flow) VALUES (?, ?, ?, ?, ?)",
+                    (ts, level, temp, flow, total_flow),
+                )
+                self.conn.commit()
+            except sqlite3.DatabaseError as exc:
+                if not self._is_malformed_error(exc):
+                    raise
+                self._recover_database()
+                self.conn.execute(
+                    "INSERT OR REPLACE INTO readings (ts, level, temp, flow, total_flow) VALUES (?, ?, ?, ?, ?)",
+                    (ts, level, temp, flow, total_flow),
+                )
+                self.conn.commit()
+
+    def query_metric(self, metric, window_minutes):
+        if metric not in {"level", "temp", "flow", "total_flow"}:
+            return []
+        now_ts = int(time.time())
+        min_ts = now_ts - window_minutes * 60
+        sql = f"SELECT ts, {metric} FROM readings WHERE ts >= ? AND {metric} IS NOT NULL ORDER BY ts ASC"
+        with self.lock:
+            try:
+                rows = self.conn.execute(sql, (min_ts,)).fetchall()
+            except sqlite3.DatabaseError as exc:
+                if not self._is_malformed_error(exc):
+                    raise
+                self._recover_database()
+                rows = []
+        return rows
+
+    def query_recent(self, limit=300):
+        with self.lock:
+            try:
+                rows = self.conn.execute(
+                    "SELECT ts, level, temp, flow, total_flow FROM readings ORDER BY ts DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+            except sqlite3.DatabaseError as exc:
+                if not self._is_malformed_error(exc):
+                    raise
+                self._recover_database()
+                rows = []
+        return list(reversed(rows))
+
+    def query_recent_dicts(self, limit=300):
+        safe_limit = max(1, min(int(limit), 2000))
+        rows = self.query_recent(safe_limit)
+        return [
+            {
+                "ts": ts,
+                "time": datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S"),
+                "level": level,
+                "temp": temp,
+                "flow": flow,
+                "total_flow": total_flow,
+            }
+            for ts, level, temp, flow, total_flow in rows
+        ]
+
+    def clear_all(self):
+        with self.lock:
+            self.conn.execute("DELETE FROM readings")
+            self.conn.commit()
+
+    def close(self):
+        with self.lock:
+            if self.conn is not None:
+                self.conn.close()
+
+
+class RemoteApiServer:
+    def __init__(self, app_window):
+        self.app_window = app_window
+        self.httpd = None
+        self.thread = None
+        self.host = os.getenv("AQUA_REMOTE_API_HOST", "").strip() or self._default_host()
+        self.port = int(os.getenv("AQUA_REMOTE_API_PORT", "8765"))
+        self.token = os.getenv("AQUA_REMOTE_API_TOKEN", "").strip() or secrets.token_urlsafe(18)
+
+    @staticmethod
+    def _default_host():
+        try:
+            out = subprocess.check_output(["tailscale", "ip", "-4"], stderr=subprocess.DEVNULL, text=True).strip()
+            if out:
+                return out.splitlines()[0].strip()
+        except Exception:
+            pass
+        return "127.0.0.1"
+
+    def start(self):
+        handler = self._make_handler()
+        self.httpd = ThreadingHTTPServer((self.host, self.port), handler)
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        if self.httpd is not None:
+            self.httpd.shutdown()
+            self.httpd.server_close()
+            self.httpd = None
+        if self.thread is not None:
+            self.thread.join(timeout=1.0)
+            self.thread = None
+
+    def _make_handler(self):
+        owner = self
+
+        class Handler(BaseHTTPRequestHandler):
+            server_version = "AquaponicsRemoteAPI/1.0"
+
+            def log_message(self, fmt, *args):
+                return
+
+            def do_OPTIONS(self):
+                self.send_response(204)
+                self._cors_headers()
+                self.end_headers()
+
+            def do_GET(self):
+                if not self._authorized():
+                    return self._json({"ok": False, "error": "unauthorized"}, 401)
+                parsed = urlparse(self.path)
+                if parsed.path == "/api/health":
+                    return self._json({"ok": True, "name": "aquaponics", "ts": int(time.time())})
+                if parsed.path == "/api/status":
+                    return self._json({"ok": True, "data": owner.app_window.remote_status_snapshot()})
+                if parsed.path == "/api/readings":
+                    query = parse_qs(parsed.query)
+                    limit = query.get("limit", ["300"])[0]
+                    try:
+                        rows = owner.app_window.store.query_recent_dicts(limit)
+                    except Exception as exc:
+                        return self._json({"ok": False, "error": str(exc)}, 500)
+                    return self._json({"ok": True, "data": rows})
+                if parsed.path == "/api/camera/snapshot":
+                    return self._send_snapshot()
+                return self._json({"ok": False, "error": "not found"}, 404)
+
+            def do_POST(self):
+                if not self._authorized():
+                    return self._json({"ok": False, "error": "unauthorized"}, 401)
+                parsed = urlparse(self.path)
+                try:
+                    payload = self._read_json()
+                except Exception as exc:
+                    return self._json({"ok": False, "error": f"invalid json: {exc}"}, 400)
+                if parsed.path == "/api/relay":
+                    try:
+                        channel = int(payload.get("channel"))
+                        state = bool(payload.get("state"))
+                    except Exception:
+                        return self._json({"ok": False, "error": "channel and state are required"}, 400)
+                    if not (RELAY_CHANNEL_MIN <= channel <= RELAY_CHANNEL_MAX):
+                        return self._json({"ok": False, "error": "channel out of range"}, 400)
+                    owner.app_window.remote_relay_requested.emit(channel, state)
+                    return self._json({"ok": True, "accepted": True, "channel": channel, "state": state})
+                if parsed.path == "/api/relays/all-off":
+                    owner.app_window.remote_all_off_requested.emit()
+                    return self._json({"ok": True, "accepted": True})
+                return self._json({"ok": False, "error": "not found"}, 404)
+
+            def _authorized(self):
+                expected = owner.token
+                header = self.headers.get("Authorization", "")
+                token = self.headers.get("X-Aqua-Token", "")
+                if header.lower().startswith("bearer "):
+                    token = header.split(" ", 1)[1].strip()
+                return bool(expected) and secrets.compare_digest(token, expected)
+
+            def _read_json(self):
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                if length <= 0:
+                    return {}
+                raw = self.rfile.read(length)
+                return json.loads(raw.decode("utf-8"))
+
+            def _json(self, obj, status=200):
+                body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+                self.send_response(status)
+                self._cors_headers()
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def _send_snapshot(self):
+                path = owner.app_window.remote_camera_snapshot_path()
+                if not path or not os.path.exists(path):
+                    return self._json({"ok": False, "error": "snapshot unavailable"}, 404)
+                try:
+                    with open(path, "rb") as f:
+                        body = f.read()
+                except Exception as exc:
+                    return self._json({"ok": False, "error": str(exc)}, 500)
+                self.send_response(200)
+                self._cors_headers()
+                self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def _cors_headers(self):
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Access-Control-Allow-Headers", "Authorization, X-Aqua-Token, Content-Type")
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+
+        return Handler
+
+
+class SensorWorker(QObject):
+    data_updated = pyqtSignal(dict)
+    log = pyqtSignal(str)
+    finished = pyqtSignal()
+
+    def __init__(self, level_sensor, temp_sensor):
+        super().__init__()
+        self.level_sensor = level_sensor
+        self.temp_sensor = temp_sensor
+        self.running = True
+        self.last_flow_sample_ts = None
+
+    def stop(self):
+        self.running = False
+
+    def run(self):
+        while self.running:
+            now = time.time()
+            if self.last_flow_sample_ts is None:
+                elapsed = 1.0
+            else:
+                elapsed = now - self.last_flow_sample_ts
+            self.last_flow_sample_ts = now
+
+            payload = {
+                "level": None,
+                "temp": None,
+                "flow": None,
+                "total_flow": None,
+                "ts_text": datetime.now().strftime("%H:%M:%S"),
+                "ts_unix": int(time.time()),
+                "level_ok": False,
+                "temp_ok": False,
+                "flow_ok": False,
+            }
+            try:
+                if self.level_sensor is not None:
+                    payload["level"] = read_level(self.level_sensor)
+                    payload["level_ok"] = True
+            except Exception as exc:
+                self.log.emit(f"{TXT['read_level_fail']}：{exc}")
+            try:
+                if self.temp_sensor is not None:
+                    payload["temp"] = read_temperature(self.temp_sensor)
+                    payload["temp_ok"] = True
+            except Exception as exc:
+                self.log.emit(f"{TXT['read_temp_fail']}：{exc}")
+            try:
+                payload["flow"], payload["total_flow"] = read_flow(elapsed)
+                payload["flow_ok"] = True
+            except Exception as exc:
+                self.log.emit(f"{TXT['read_flow_fail']}：{exc}")
+            self.data_updated.emit(payload)
+            time.sleep(1.0)
+        self.finished.emit()
+
+
+class TrendChartWidget(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.points = []
+        self.setMinimumHeight(360)
+
+    def set_data(self, points):
+        self.points = points
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        rect = self.rect().adjusted(80, 24, -20, -72)
+        painter.fillRect(self.rect(), QColor("#ffffff"))
+        if rect.width() <= 0 or rect.height() <= 0:
+            return
+
+        y_ticks = 6
+        x_ticks = 6
+        painter.setPen(QPen(QColor("#d9e2ec"), 1))
+        for i in range(y_ticks):
+            y = rect.top() + int(i * rect.height() / (y_ticks - 1))
+            painter.drawLine(rect.left(), y, rect.right(), y)
+        for i in range(x_ticks):
+            x = rect.left() + int(i * rect.width() / (x_ticks - 1))
+            painter.drawLine(x, rect.top(), x, rect.bottom())
+
+        if len(self.points) < 2:
+            painter.setPen(QPen(QColor("#627d98")))
+            painter.drawText(rect, Qt.AlignCenter, TXT["trend_wait"])
+            return
+
+        values = [v for _, v in self.points]
+        v_min = min(values)
+        v_max = max(values)
+        if abs(v_max - v_min) < 1e-8:
+            v_min -= 1.0
+            v_max += 1.0
+        pad = (v_max - v_min) * 0.1
+        v_min -= pad
+        v_max += pad
+
+        ts_min = self.points[0][0]
+        ts_max = self.points[-1][0]
+        if ts_max <= ts_min:
+            ts_max = ts_min + 1
+
+        painter.setPen(QPen(QColor("#0b7285"), 3))
+        prev = None
+        for ts, val in self.points:
+            x = rect.left() + ((ts - ts_min) / (ts_max - ts_min)) * rect.width()
+            y_ratio = (val - v_min) / (v_max - v_min)
+            y = rect.bottom() - y_ratio * rect.height()
+            p = QPointF(x, y)
+            if prev is not None:
+                painter.drawLine(prev, p)
+            prev = p
+
+        painter.setPen(QPen(QColor("#243b53"), 2))
+        painter.drawRect(rect)
+        painter.setPen(QPen(QColor("#334e68")))
+        for i in range(y_ticks):
+            y = rect.top() + int(i * rect.height() / (y_ticks - 1))
+            v = v_max - (i / (y_ticks - 1)) * (v_max - v_min)
+            painter.drawText(8, y + 5, f"{v:.2f}")
+        for i in range(x_ticks):
+            x = rect.left() + int(i * rect.width() / (x_ticks - 1))
+            tick_ts = ts_min + int((i / (x_ticks - 1)) * (ts_max - ts_min))
+            label = datetime.fromtimestamp(tick_ts).strftime("%H:%M:%S")
+            painter.drawText(x - 30, rect.bottom() + 24, label)
+
+
+class RelaySwitch(QWidget):
+    toggled = pyqtSignal(bool)
+
+    def __init__(self):
+        super().__init__()
+        self._checked = False
+        self.setFixedSize(94, 40)
+
+    def setChecked(self, state):
+        self._checked = state
+        self.update()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._checked = not self._checked
+            self.toggled.emit(self._checked)
+            self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        r = self.rect().adjusted(2, 2, -2, -2)
+        bg = QColor("#76d672") if self._checked else QColor("#f06292")
+        painter.setBrush(bg)
+        painter.setPen(QPen(QColor("#c1c7d0"), 1))
+        painter.drawRoundedRect(r, 18, 18)
+
+        painter.setPen(QPen(QColor("#1f2933")))
+        font = painter.font()
+        font.setPointSize(13)
+        font.setBold(True)
+        painter.setFont(font)
+        symbol = "\u2713" if self._checked else "\u2715"
+        symbol_x = r.left() + 14 if self._checked else r.right() - 25
+        painter.drawText(symbol_x, r.center().y() + 5, symbol)
+
+        thumb_d = 30
+        x = r.right() - thumb_d - 4 if self._checked else r.left() + 4
+        y = r.top() + (r.height() - thumb_d) // 2
+        painter.setBrush(QColor("#ffffff"))
+        painter.setPen(QPen(QColor("#d0d7de"), 1))
+        painter.drawEllipse(x, y, thumb_d, thumb_d)
+
+
+class ClickableMetricCard(QFrame):
+    clicked = pyqtSignal(str)
+
+    def __init__(self, key, title, unit):
+        super().__init__()
+        self.key = key
+        self.setObjectName("metricCard")
+        self.setCursor(Qt.PointingHandCursor)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(8)
+
+        self.title = QLabel(title)
+        self.title.setObjectName("cardTitle")
+        self.value = QLabel("--")
+        self.value.setObjectName("cardValue")
+        self.unit = QLabel(unit)
+        self.unit.setObjectName("cardUnit")
+        self.status = QLabel(TXT["not_init"])
+        self.status.setObjectName("cardStatus")
+        self.hint = QLabel(TXT["hint"])
+        self.hint.setObjectName("cardHint")
+
+        layout.addWidget(self.title)
+        layout.addWidget(self.value)
+        layout.addWidget(self.unit)
+        layout.addWidget(self.status)
+        layout.addWidget(self.hint)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.clicked.emit(self.key)
+        super().mousePressEvent(event)
+
+
+class RelayTile(QFrame):
+    def __init__(self, channel):
+        super().__init__()
+        self.channel = channel
+        self.setObjectName("relayTile")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(6)
+        self.channel_label = QLabel(f"CH{channel}")
+        self.channel_label.setObjectName("relayChannel")
+        self.status_label = QLabel(TXT["off"])
+        self.status_label.setObjectName("relayStatusOff")
+        self.switch = RelaySwitch()
+        layout.addWidget(self.channel_label)
+        layout.addWidget(self.status_label)
+        layout.addWidget(self.switch, 0, Qt.AlignLeft)
+
+
+class BaseLLMProvider:
+    def chat(self, text):
+        raise NotImplementedError
+
+
+class OpenAICompatibleProvider(BaseLLMProvider):
+    def __init__(self, base_url, api_key, model, timeout_sec=18, max_tokens=180):
+        self.base_url = base_url.rstrip("/")
+        self.api_key = api_key
+        self.model = model
+        self.timeout_sec = timeout_sec
+        self.max_tokens = max_tokens
+        self.system_prompt = (
+            "你是鱼菜共生控制面板里的中文语音助手。"
+            "回答要像现场语音一样简短、自然、明确，默认不超过80个汉字。"
+            "涉及设备控制时，只说明可执行建议；真正的继电器开关由本地程序解析并执行。"
+            "如果用户问水位、水温、流速等实时数值，而当前消息没有提供数据，请提示查看屏幕实时数据。"
+            "除系统控制外，也可以回答常识、学习、生活和技术问题。"
+            "当启用联网搜索时，优先结合最新网页信息回答，并尽量说明信息来源。"
+        )
+
+    def _bool_env(self, name, default=False):
+        raw = os.getenv(name, "").strip().lower()
+        if not raw:
+            return default
+        return raw in {"1", "true", "yes", "on"}
+
+    def _clean_answer(self, text):
+        if not text:
+            return ""
+        text = re.sub(r"<think>.*?</think>", "", str(text), flags=re.S | re.I)
+        text = re.sub(r"\s+", " ", text).strip()
+        return text
+
+    def _image_content(self, image_path):
+        if not image_path or not os.path.exists(image_path):
+            return None
+        try:
+            with open(image_path, "rb") as f:
+                encoded = base64.b64encode(f.read()).decode("ascii")
+            return {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{encoded}"}}
+        except Exception:
+            return None
+
+    def chat(self, text, image_path=None, enable_search=None):
+        if requests is None:
+            return None
+        url = f"{self.base_url}/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+        user_content = text
+        image_content = self._image_content(image_path)
+        if image_content is not None:
+            user_content = [
+                {"type": "text", "text": text or "请分析这张摄像头画面。"},
+                image_content,
+            ]
+        payload = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": self.system_prompt},
+                {"role": "user", "content": user_content},
+            ],
+            "temperature": float(os.getenv("AQUA_LLM_TEMPERATURE", "0.35")),
+            "top_p": float(os.getenv("AQUA_LLM_TOP_P", "0.8")),
+            "max_tokens": self.max_tokens,
+            "stream": False,
+        }
+        if not self._bool_env("AQUA_LLM_ENABLE_THINKING", False):
+            payload["enable_thinking"] = False
+        if enable_search is None:
+            enable_search = self._bool_env("AQUA_LLM_ENABLE_SEARCH", True)
+        if enable_search and image_content is None:
+            payload["enable_search"] = True
+            payload["search_options"] = {
+                "forced_search": self._bool_env("AQUA_LLM_FORCE_SEARCH", False),
+                "enable_source": True,
+            }
+        try:
+            resp = requests.post(url, json=payload, headers=headers, timeout=(4, self.timeout_sec))
+            resp.raise_for_status()
+            data = resp.json()
+            message = data["choices"][0]["message"]
+            content = message.get("content", "")
+            if isinstance(content, list):
+                content = "".join(part.get("text", "") if isinstance(part, dict) else str(part) for part in content)
+            return self._clean_answer(content)
+        except Exception as exc:
+            print(f"LLM调用失败：{type(exc).__name__}: {exc}")
+            return None
+
+
+class VoiceCommandController(QObject):
+    status = pyqtSignal(str)
+    recognized = pyqtSignal(str)
+    answered = pyqtSignal(str)
+    parsed_command = pyqtSignal(dict)
+    level_changed = pyqtSignal(float)
+
+    def __init__(self, llm_provider=None, image_provider=None):
+        super().__init__()
+        self.llm_provider = llm_provider
+        self.image_provider = image_provider
+        self.running = False
+        self.worker = None
+        self.vosk_model = None
+
+    def start(self, timeout_sec=15):
+        if self.running:
+            return
+        ok, setup_msg = self.diagnose_voice_setup()
+        if not ok:
+            self.status.emit(f"AI语音启用失败：{setup_msg}")
+            return
+        if setup_msg and "兜底" in setup_msg:
+            self.status.emit(setup_msg)
+        self.running = True
+        self.worker = threading.Thread(target=self._run, args=(timeout_sec,), daemon=True)
+        self.worker.start()
+
+    def stop(self):
+        self.running = False
+
+    def _find_wakeup_audio(self):
+        return _find_audio_file(VOICE_WAKEUP_CANDIDATES)
+
+    def _play_audio_file(self, path):
+        return play_audio_file(path)
+
+    def _pyaudio_status(self):
+        try:
+            import pyaudio  # noqa: F401
+            return True, ""
+        except Exception as exc:
+            return False, f"{type(exc).__name__}: {exc}"
+
+    def diagnose_voice_setup(self):
+        issues = []
+        hints = []
+        pyaudio_ok, pyaudio_detail = self._pyaudio_status()
+        arecord_ok = shutil.which("arecord") is not None
+        arecord_devices = self._list_arecord_devices() if arecord_ok else []
+        sr_mics = []
+        if sr is not None:
+            try:
+                sr_mics = sr.Microphone.list_microphone_names()
+            except Exception:
+                pass
+        else:
+            hints.append("SpeechRecognition 未安装，将使用 arecord 录音")
+
+        if not pyaudio_ok and not arecord_ok:
+            issues.append(f"PyAudio 未安装或不可用（{pyaudio_detail}），且系统没有 arecord")
+            hints.append("运行 ./install_voice_deps.sh")
+        elif not pyaudio_ok:
+            hints.append("PyAudio 不可用，将尝试 arecord 兜底录音")
+
+        if not arecord_devices and not sr_mics:
+            issues.append("未发现麦克风录音设备")
+            hints.append("检查 USB 麦克风连接，运行 arecord -l")
+
+        engine = os.getenv("AQUA_ASR_ENGINE", "aliyun").strip().lower()
+        if engine in {"aliyun", "dashscope"} and (Recognition is None or dashscope is None):
+            issues.append("dashscope 未安装或不可用，阿里云语音识别无法使用")
+            hints.append("运行：.venv/bin/python -m pip install -i https://pypi.tuna.tsinghua.edu.cn/simple dashscope")
+        if engine == "google" and sr is None:
+            issues.append("Google 识别需要 SpeechRecognition")
+
+        ok = not issues
+        message = "；".join(issues + hints) if (issues or hints) else "语音依赖和麦克风检查通过"
+        return ok, message
+
+    def _preferred_microphone_index(self):
+        env_idx = os.getenv("AQUA_MIC_INDEX", "").strip()
+        if env_idx.isdigit():
+            return int(env_idx)
+        try:
+            names = sr.Microphone.list_microphone_names()
+        except Exception:
+            return None
+        preferred = ("USB2.0 Device", "USB PnP Sound Device", "USB", "Audio")
+        for keyword in preferred:
+            for idx, name in enumerate(names):
+                if keyword.lower() in name.lower() and "hdmi" not in name.lower():
+                    return idx
+        return None
+
+    def _preferred_arecord_device(self):
+        env_dev = os.getenv("AQUA_MIC_DEVICE", "").strip()
+        devices = self._list_arecord_devices()
+        if env_dev and env_dev in devices:
+            return env_dev
+        if env_dev:
+            print(f"录音设备不可用，自动选择当前设备：{env_dev}")
+        if devices:
+            return devices[0]
+        return ""
+
+    def _list_arecord_devices(self):
+        try:
+            out = subprocess.check_output(["arecord", "-l"], stderr=subprocess.DEVNULL, text=True)
+        except Exception:
+            return []
+        matches = re.findall(r"card\s+(\d+):\s+(.+?),\s+device\s+(\d+):", out)
+        usb_devices = []
+        other_devices = []
+        for card, name, dev in matches:
+            device = f"plughw:{card},{dev}"
+            if "usb" in name.lower() or "device" in name.lower():
+                usb_devices.append(device)
+            else:
+                other_devices.append(device)
+        return usb_devices + other_devices
+
+    def _find_vosk_model_path(self):
+        env_path = os.getenv("AQUA_VOSK_MODEL_PATH", "").strip()
+        if env_path and os.path.isdir(env_path):
+            return env_path
+        base = os.path.dirname(os.path.abspath(__file__))
+        for rel in VOSK_MODEL_CANDIDATES:
+            path = os.path.join(base, rel)
+            if os.path.isdir(path):
+                return path
+        return None
+
+    def _recognize_vosk_wav(self, wav_path):
+        global vosk, VOSK_IMPORT_ERROR
+        if vosk is None and VOSK_IMPORT_ERROR is None:
+            try:
+                import vosk as vosk_module
+                vosk_module.SetLogLevel(-1)
+                vosk = vosk_module
+            except BaseException as exc:
+                VOSK_IMPORT_ERROR = exc
+                return None
+        if vosk is None:
+            return None
+        model_path = self._find_vosk_model_path()
+        if not model_path:
+            return None
+        if self.vosk_model is None:
+            self.vosk_model = vosk.Model(model_path)
+        with wave.open(wav_path, "rb") as wf:
+            if wf.getnchannels() != 1 or wf.getsampwidth() != 2:
+                return None
+            recognizer = vosk.KaldiRecognizer(self.vosk_model, wf.getframerate())
+            recognizer.SetWords(False)
+            while True:
+                data = wf.readframes(4000)
+                if not data:
+                    break
+                recognizer.AcceptWaveform(data)
+            result = json.loads(recognizer.FinalResult() or "{}")
+        return str(result.get("text", "")).replace(" ", "").strip() or None
+
+    def _write_audio_to_wav(self, audio):
+        fd, wav_path = tempfile.mkstemp(prefix="aqua_voice_sr_", suffix=".wav")
+        os.close(fd)
+        with open(wav_path, "wb") as f:
+            f.write(audio.get_wav_data(convert_rate=16000, convert_width=2))
+        return wav_path
+
+    def _dashscope_api_key(self):
+        return (
+            os.getenv("DASHSCOPE_API_KEY", "").strip()
+            or os.getenv("AQUA_LLM_API_KEY", "").strip().strip('"')
+            or os.getenv("QWEN_API_KEY", "").strip().strip('"')
+        )
+
+    def _recognize_aliyun_wav(self, wav_path):
+        if Recognition is None or dashscope is None:
+            return None
+        api_key = self._dashscope_api_key()
+        if not api_key:
+            return None
+        dashscope.api_key = api_key
+        model = os.getenv("AQUA_ASR_MODEL", "paraformer-realtime-v2").strip()
+        try:
+            rec = Recognition(model=model, format="wav", sample_rate=16000)
+            result = rec.call(wav_path)
+            sentence = getattr(result, "get_sentence", lambda: None)()
+            if sentence and isinstance(sentence, dict):
+                text = sentence.get("text")
+                if text:
+                    return str(text).strip()
+            output = getattr(result, "output", None)
+            if isinstance(output, dict):
+                for key in ("text", "sentence"):
+                    if output.get(key):
+                        return str(output[key]).strip()
+                sentences = output.get("sentences")
+                if isinstance(sentences, list):
+                    text = "".join(str(item.get("text", "")) for item in sentences if isinstance(item, dict))
+                    if text:
+                        return text.strip()
+            if isinstance(result, dict):
+                output = result.get("output", {})
+                if isinstance(output, dict):
+                    if output.get("text"):
+                        return str(output["text"]).strip()
+                    sentences = output.get("sentences")
+                    if isinstance(sentences, list):
+                        text = "".join(str(item.get("text", "")) for item in sentences if isinstance(item, dict))
+                        if text:
+                            return text.strip()
+        except Exception as exc:
+            print(f"阿里云语音识别失败：{type(exc).__name__}: {exc}")
+        return None
+
+    def _recognize_speech(self, recognizer, audio, wav_path=None):
+        engine = os.getenv("AQUA_ASR_ENGINE", "aliyun").strip().lower()
+        temp_wav = None
+        try:
+            use_wav = wav_path
+            if use_wav is None and audio is not None:
+                temp_wav = self._write_audio_to_wav(audio)
+                use_wav = temp_wav
+            if engine in {"auto", "aliyun", "dashscope"}:
+                text = self._recognize_aliyun_wav(use_wav) if use_wav else None
+                if text:
+                    return text
+                if engine in {"aliyun", "dashscope"}:
+                    raise RuntimeError("阿里云语音识别不可用，请安装dashscope并检查DASHSCOPE_API_KEY/AQUA_LLM_API_KEY")
+            if engine in {"auto", "vosk"}:
+                use_wav = wav_path
+                if use_wav is None and audio is not None:
+                    temp_wav = self._write_audio_to_wav(audio)
+                    use_wav = temp_wav
+                text = self._recognize_vosk_wav(use_wav) if use_wav else None
+                if text:
+                    return text
+                if engine == "vosk":
+                    raise RuntimeError("Vosk离线识别不可用，请安装vosk并配置AQUA_VOSK_MODEL_PATH")
+            if engine == "google":
+                if recognizer is None or audio is None:
+                    raise RuntimeError("Google 识别需要 SpeechRecognition/PyAudio")
+                if shutil.which("flac") is None:
+                    raise RuntimeError("缺少 flac，请执行：sudo apt install -y flac")
+                return recognizer.recognize_google(audio, language="zh-CN")
+            raise RuntimeError("语音识别失败：阿里云和离线Vosk均未返回文本")
+        except Exception as exc:
+            if sr is not None and isinstance(exc, sr.RequestError):
+                raise RuntimeError(f"在线语音识别请求失败：{exc}")
+            raise
+        finally:
+            if temp_wav:
+                try:
+                    os.remove(temp_wav)
+                except Exception:
+                    pass
+
+    def _should_use_camera(self, text):
+        return any(key in text for key in ("摄像头", "画面", "图片", "图像", "看到", "看看", "识别一下", "观察"))
+
+    def _speak(self, text, prefer_wakeup_file=False):
+        if prefer_wakeup_file:
+            wake_audio = self._find_wakeup_audio()
+            if wake_audio and self._play_audio_file(wake_audio):
+                return
+        if shutil.which("espeak-ng"):
+            try:
+                subprocess.run(
+                    ["espeak-ng", "-v", "zh", "-s", "160", text],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=8,
+                )
+                return
+            except Exception:
+                pass
+        if shutil.which("espeak"):
+            try:
+                subprocess.run(
+                    ["espeak", "-s", "160", text],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=8,
+                )
+            except Exception:
+                pass
+
+    def _parse_command(self, text):
+        t = text.replace(" ", "").replace("，", "").replace("。", "").upper()
+        cn_digits = {
+            "一": "1",
+            "幺": "1",
+            "二": "2",
+            "两": "2",
+            "三": "3",
+            "四": "4",
+            "五": "5",
+            "六": "6",
+            "七": "7",
+            "八": "8",
+        }
+        for cn, digit in cn_digits.items():
+            t = t.replace(cn, digit)
+
+        if any(key in t for key in ("全部关闭", "全部关掉", "全关", "关闭全部", "关闭所有", "关掉所有", "所有关闭")):
+            return {"action": "all_off"}
+
+        on_words = ("打开", "开启", "启动", "开起", "开一下", "开")
+        off_words = ("关闭", "关掉", "停止", "停掉", "断开", "关一下", "关")
+        has_on = any(word in t for word in on_words)
+        has_off = any(word in t for word in off_words)
+        if not (has_on or has_off):
+            return None
+
+        channel_patterns = [
+            r"CH([1-8])",
+            r"([1-8])号",
+            r"第([1-8])路",
+            r"([1-8])路",
+            r"继电器([1-8])",
+            r"([1-8])继电器",
+            r"通道([1-8])",
+            r"([1-8])通道",
+            r"([1-8])",
+        ]
+        channel = None
+        for pattern in channel_patterns:
+            m = re.search(pattern, t)
+            if m:
+                channel = int(m.group(1))
+                break
+        if channel is None:
+            return None
+
+        # If both appear, prefer the last action word in the spoken sentence.
+        last_on = max((t.rfind(word) for word in on_words), default=-1)
+        last_off = max((t.rfind(word) for word in off_words), default=-1)
+        state = last_on > last_off
+        return {"action": "relay", "channel": channel, "state": state}
+        return None
+
+    def _run(self, timeout_sec):
+        self.status.emit(TXT["voice_wakeup"])
+        self._speak(TXT["voice_wakeup"], prefer_wakeup_file=True)
+        if not self.running:
+            return
+        try:
+            self.status.emit(TXT["voice_listening"])
+            recog = sr.Recognizer() if sr is not None else None
+            audio = None
+            mic_exc = None
+            audio_wav_path = None
+            min_voice_rms = int(os.getenv("AQUA_MIC_MIN_RMS", "120"))
+            if sr is not None:
+                try:
+                    mic_index = self._preferred_microphone_index()
+                    mic_kwargs = {"device_index": mic_index} if mic_index is not None else {}
+                    with sr.Microphone(**mic_kwargs) as source:
+                        recog.adjust_for_ambient_noise(source, duration=0.4)
+                        energy_gate = max(150.0, recog.energy_threshold * 0.65)
+                        max_chunks = int((timeout_sec * source.SAMPLE_RATE) / source.CHUNK)
+                        silence_limit = max(8, int((0.9 * source.SAMPLE_RATE) / source.CHUNK))
+                        chunks = []
+                        speaking = False
+                        silence_chunks = 0
+                        peak_rms = 0
+
+                        for _ in range(max_chunks):
+                            if not self.running:
+                                break
+                            buf = source.stream.read(source.CHUNK)
+                            chunks.append(buf)
+                            rms = float(_pcm_rms(buf, source.SAMPLE_WIDTH))
+                            peak_rms = max(peak_rms, int(rms))
+                            level = min(1.0, rms / 3200.0)
+                            self.level_changed.emit(level)
+
+                            if rms >= energy_gate:
+                                speaking = True
+                                silence_chunks = 0
+                            elif speaking:
+                                silence_chunks += 1
+                                if silence_chunks >= silence_limit:
+                                    break
+
+                        if peak_rms >= min_voice_rms:
+                            audio = sr.AudioData(b"".join(chunks), source.SAMPLE_RATE, source.SAMPLE_WIDTH)
+                        else:
+                            mic_exc = RuntimeError(f"PyAudio录音音量过低，峰值RMS={peak_rms}")
+                except Exception as exc:
+                    mic_exc = exc
+
+            # Fallback when PyAudio/mic stream is unavailable:
+            # record with arecord and recognize directly from wav.
+            if audio is None and shutil.which("arecord"):
+                self.status.emit(f"{TXT['voice_listening']}（arecord 兜底）")
+                fd, wav_path = tempfile.mkstemp(prefix="aqua_voice_", suffix=".wav")
+                os.close(fd)
+                try:
+                    cmd = [
+                        "arecord",
+                        "-q",
+                    ]
+                    record_device = self._preferred_arecord_device()
+                    if record_device:
+                        cmd.extend(["-D", record_device])
+                    cmd.extend([
+                        "-d",
+                        str(max(3, min(10, int(timeout_sec)))),
+                        "-f",
+                        "S16_LE",
+                        "-r",
+                        "16000",
+                        "-c",
+                        "1",
+                        wav_path,
+                    ])
+                    subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout_sec + 2)
+                    audio_wav_path = wav_path
+                    self.level_changed.emit(0.45)
+                    if sr is not None and recog is not None:
+                        with sr.AudioFile(wav_path) as source:
+                            audio = recog.record(source)
+                except Exception:
+                    try:
+                        os.remove(wav_path)
+                    except Exception:
+                        pass
+                    raise
+
+            if audio is None and audio_wav_path is None:
+                if mic_exc is not None:
+                    raise RuntimeError(f"麦克风不可用：{mic_exc}")
+                raise RuntimeError("未能获取语音输入")
+            text = self._recognize_speech(recog, audio, audio_wav_path)
+            self.level_changed.emit(0.0)
+            self.recognized.emit(text)
+            cmd = self._parse_command(text)
+            if cmd is not None:
+                self.parsed_command.emit(cmd)
+                self.status.emit(TXT["voice_cmd_exec"])
+            else:
+                if self.llm_provider is not None:
+                    self.status.emit(TXT["voice_thinking"])
+                    image_path = None
+                    if self.image_provider is not None and self._should_use_camera(text):
+                        try:
+                            image_path = self.image_provider()
+                        except Exception:
+                            image_path = None
+                    llm_resp = self.llm_provider.chat(text, image_path=image_path, enable_search=(image_path is None))
+                    if image_path:
+                        try:
+                            os.remove(image_path)
+                        except Exception:
+                            pass
+                    if llm_resp:
+                        self.answered.emit(llm_resp)
+                        self.status.emit(TXT["voice_answered"])
+                        self._speak(llm_resp[:120])
+                        return
+                self.status.emit(TXT["voice_no_command"])
+        except Exception as exc:
+            self.level_changed.emit(0.0)
+            self.status.emit(f"{TXT['voice_no_command']}：{exc}")
+        finally:
+            try:
+                if "audio_wav_path" in locals() and audio_wav_path:
+                    os.remove(audio_wav_path)
+            except Exception:
+                pass
+            self.level_changed.emit(0.0)
+            self.running = False
+
+
+class VoiceEffectOverlay(QWidget):
+    closed = pyqtSignal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowFlags(Qt.FramelessWindowHint | Qt.Tool)
+        self.setAttribute(Qt.WA_DeleteOnClose, True)
+        self.phase = 0.0
+        self.live_level = 0.0
+        self.status_text = TXT["voice_idle"]
+        self.result_text = ""
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self._tick)
+        self.timer.start(40)
+        self.auto_close_timer = QTimer(self)
+        self.auto_close_timer.setSingleShot(True)
+        self.auto_close_timer.timeout.connect(self.close)
+        self.auto_close_timer.start(15000)
+
+    def set_status(self, text):
+        self.status_text = text
+        self.update()
+
+    def set_result(self, text):
+        self.result_text = text
+        self.update()
+
+    def set_level(self, level):
+        try:
+            self.live_level = max(0.0, min(1.0, float(level)))
+        except Exception:
+            self.live_level = 0.0
+        self.update()
+
+    def _tick(self):
+        self.phase += 0.22
+        self.update()
+
+    def mousePressEvent(self, event):
+        self.close()
+
+    def closeEvent(self, event):
+        self.closed.emit()
+        super().closeEvent(event)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        painter.fillRect(self.rect(), QColor(8, 12, 30, 236))
+
+        w = self.width()
+        h = self.height()
+        center_y = h * 0.58
+        start_x = int(w * 0.16)
+        end_x = int(w * 0.84)
+        width = max(end_x - start_x, 1)
+
+        colors = ["#4dd0e1", "#7c4dff", "#00e676", "#40c4ff"]
+        amp_boost = 1.0 + self.live_level * 1.8
+        amps = [16 * amp_boost, 24 * amp_boost, 18 * amp_boost, 12 * amp_boost]
+        freqs = [2.3, 1.8, 2.9, 3.4]
+
+        for i, color in enumerate(colors):
+            painter.setPen(QPen(QColor(color), 3))
+            prev = None
+            for x in range(start_x, end_x):
+                t = (x - start_x) / width
+                y = center_y + amps[i] * (1.0 - abs(2 * t - 1)) * math.sin(
+                    (t * freqs[i] * 6.28318) + self.phase + i * 0.8
+                )
+                p = QPointF(x, y)
+                if prev is not None:
+                    painter.drawLine(prev, p)
+                prev = p
+
+        painter.setPen(QPen(QColor("#e6eefc")))
+        painter.setFont(QFont("Noto Sans CJK SC", 18, QFont.Bold))
+        painter.drawText(self.rect().adjusted(0, 12, 0, 0), Qt.AlignHCenter | Qt.AlignTop, TXT["voice_title"])
+        painter.setFont(QFont("Noto Sans CJK SC", 12))
+        painter.drawText(self.rect().adjusted(24, 0, -24, -18), Qt.AlignHCenter | Qt.AlignBottom, self.status_text)
+        if self.result_text:
+            painter.setFont(QFont("Noto Sans CJK SC", 11))
+            painter.setPen(QPen(QColor("#b9d3ff")))
+            painter.drawText(self.rect().adjusted(24, h - 88, -24, -42), Qt.AlignCenter, self.result_text[:80])
+
+
+class AquaponicsQtWindow(QMainWindow):
+    ai_answer_ready = pyqtSignal(str, str)
+    ai_answer_error = pyqtSignal(str)
+    remote_relay_requested = pyqtSignal(int, bool)
+    remote_all_off_requested = pyqtSignal()
+
+    def __init__(self, fullscreen=False):
+        super().__init__()
+        self.setWindowTitle(TXT["window_title"])
+        self.resize(1250, 760)
+        self.setMinimumSize(1024, 620)
+
+        self.level_sensor = None
+        self.temp_sensor = None
+        self.relay = None
+        self.worker_thread = None
+        self.worker = None
+        self.monitoring = False
+        self.camera_capture = None
+        self.camera_timer = None
+        self.camera_device = None
+        self.camera_snapshot_path = os.path.join(tempfile.gettempdir(), "aquaponics_camera.jpg")
+        self.camera_process = None
+        self.camera_frame_buffer = bytearray()
+        self.camera_frame_size = CAMERA_WIDTH * CAMERA_HEIGHT * 3
+
+        self.warned_alert_keys = set()
+        self.latest_data = {}
+        self.remote_api = None
+
+        self.relay_states = {i: False for i in range(1, 9)}
+        self.relay_tiles = {}
+        self.relay_status_summary = {}
+
+        self.metric_titles = {
+            "level": "\u6db2\u4f4d",
+            "temp": "\u6c34\u6e29",
+            "flow": "\u6d41\u901f",
+            "total_flow": "\u7d2f\u8ba1\u6d41\u91cf",
+        }
+        self.current_trend_key = "temp"
+        self.current_window_minutes = 60
+        self.voice_overlay = None
+        self.last_voice_text = ""
+        self.ui_config_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), UI_CONFIG_NAME)
+        self.ui_config = self._load_ui_config()
+        self.home_title_text = self.ui_config.get("home_title", TXT["header_title"]).strip() or TXT["header_title"]
+
+        db_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "aquaponics_data.db")
+        self.store = DataStore(db_path)
+        self.db_path = db_path
+        self.llm_provider = self._build_llm_provider()
+        self.voice_controller = VoiceCommandController(self.llm_provider, image_provider=self.capture_camera_snapshot_for_ai)
+        self.voice_controller.status.connect(self.on_voice_status)
+        self.voice_controller.recognized.connect(self.on_voice_recognized)
+        self.voice_controller.answered.connect(self.on_voice_answered)
+        self.voice_controller.parsed_command.connect(self.on_voice_command)
+        self.voice_controller.level_changed.connect(self.on_voice_level_changed)
+        self.ai_answer_ready.connect(self.on_ai_answer_ready)
+        self.ai_answer_error.connect(self.on_ai_answer_error)
+        self.remote_relay_requested.connect(lambda ch, state: self.set_relay(ch, state, source="remote", show_errors=False))
+        self.remote_all_off_requested.connect(lambda: self.all_relays_off(source="remote", show_errors=False))
+
+        self._build_ui()
+        self._apply_style()
+        self._init_devices()
+        self.status_timer = QTimer(self)
+        self.status_timer.timeout.connect(self.update_system_status)
+        self.status_timer.start(5000)
+        self.update_system_status()
+        self.start_camera()
+        self.start_remote_api()
+        QTimer.singleShot(600, self.start_monitor)
+        if fullscreen:
+            self.showFullScreen()
+
+    def _build_ui(self):
+        root = QWidget()
+        self.setCentralWidget(root)
+        root_layout = QHBoxLayout(root)
+        root_layout.setContentsMargins(0, 0, 0, 0)
+        root_layout.setSpacing(0)
+
+        self.sidebar = QFrame()
+        self.sidebar.setObjectName("sidebar")
+        self.sidebar.setFixedWidth(240)
+        self.sidebar_layout = QVBoxLayout(self.sidebar)
+        self.sidebar_layout.setContentsMargins(12, 16, 12, 16)
+        self.sidebar_layout.setSpacing(8)
+        root_layout.addWidget(self.sidebar, 0)
+
+        self.content_wrap = QWidget()
+        self.content_layout = QVBoxLayout(self.content_wrap)
+        self.content_layout.setContentsMargins(0, 0, 0, 0)
+        root_layout.addWidget(self.content_wrap, 1)
+
+        self._build_sidebar()
+        self._build_pages()
+
+    def _build_sidebar(self):
+        top = QHBoxLayout()
+        self.logo_btn = QPushButton("A")
+        self.logo_btn.setObjectName("logoBtn")
+        self.logo_btn.setFixedSize(44, 44)
+        self.logo_btn.clicked.connect(self.open_voice_overlay)
+        self._apply_logo_icon()
+        top.addWidget(self.logo_btn, 0, Qt.AlignLeft)
+        top.addStretch(1)
+        self.sidebar_layout.addLayout(top)
+
+        self.sidebar_layout.addSpacing(18)
+
+        self.nav_sub_wrap = QWidget()
+        self.nav_sub_layout = QVBoxLayout(self.nav_sub_wrap)
+        self.nav_sub_layout.setContentsMargins(0, 0, 0, 0)
+        self.nav_sub_layout.setSpacing(8)
+        self.sidebar_layout.addWidget(self.nav_sub_wrap)
+
+        self.nav_items = [
+            ("\u2302", TXT["menu_home"], PAGE_HOME),
+            ("\u2699", TXT["menu_device"], PAGE_DEVICE),
+            ("\u25c9", TXT["menu_ai"], PAGE_AI),
+            ("\u2630", TXT["menu_log"], PAGE_LOG),
+            ("data_icon", TXT["menu_data"], PAGE_DATA),
+            ("\u25a1", TXT["menu_camera"], PAGE_CAMERA),
+            ("\u2692", TXT["menu_setting"], PAGE_SETTING),
+        ]
+
+        self.nav_buttons = {}
+        for icon, label, page in self.nav_items:
+            btn = QPushButton(label)
+            btn.setObjectName("navSubBtn")
+            btn.setMinimumHeight(36)
+            if page == PAGE_DATA:
+                btn.setIcon(self._make_data_nav_icon())
+                btn.setIconSize(QSize(20, 20))
+            btn.clicked.connect(lambda _, p=page: self.goto_page(p))
+            self.nav_sub_layout.addWidget(btn)
+            self.nav_buttons[page] = btn
+
+        self.sidebar_layout.addStretch(1)
+
+    def _make_data_nav_icon(self):
+        pix = QPixmap(24, 24)
+        pix.fill(Qt.transparent)
+        painter = QPainter(pix)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        pen = QPen(QColor("#f7fbff"), 2)
+        painter.setPen(pen)
+        painter.drawLine(4, 19, 21, 19)
+        painter.drawLine(4, 19, 4, 5)
+        painter.drawLine(6, 16, 10, 12)
+        painter.drawLine(10, 12, 14, 14)
+        painter.drawLine(14, 14, 20, 7)
+        painter.setBrush(QColor("#f7fbff"))
+        for x, y in [(6, 16), (10, 12), (14, 14), (20, 7)]:
+            painter.drawEllipse(x - 2, y - 2, 4, 4)
+        painter.end()
+        return QIcon(pix)
+
+    def _build_pages(self):
+        self.stack = QStackedWidget()
+        self.content_layout.addWidget(self.stack)
+
+        self.home_page = QWidget()
+        self.device_page = QWidget()
+        self.ai_page = QWidget()
+        self.log_page = QWidget()
+        self.data_page = QWidget()
+        self.camera_page = QWidget()
+        self.setting_page = QWidget()
+        self.trend_page = QWidget()
+
+        self.stack.addWidget(self.home_page)
+        self.stack.addWidget(self.device_page)
+        self.stack.addWidget(self.ai_page)
+        self.stack.addWidget(self.log_page)
+        self.stack.addWidget(self.data_page)
+        self.stack.addWidget(self.camera_page)
+        self.stack.addWidget(self.setting_page)
+        self.stack.addWidget(self.trend_page)
+
+        self._build_home_page()
+        self._build_device_page()
+        self._build_ai_page()
+        self._build_log_page()
+        self._build_data_page()
+        self._build_camera_page()
+        self._build_setting_page()
+        self._build_trend_page()
+
+    def _page_header(self, parent_layout, title_text):
+        row = QHBoxLayout()
+        title = QLabel(title_text)
+        title.setObjectName("pageTitle")
+        row.addWidget(title)
+        row.addStretch(1)
+        parent_layout.addLayout(row)
+
+    def _build_home_page(self):
+        outer = QVBoxLayout(self.home_page)
+        outer.setContentsMargins(16, 14, 16, 14)
+        outer.setSpacing(12)
+        top_row = QHBoxLayout()
+        self.home_title_label = QLabel(self.home_title_text)
+        self.home_title_label.setObjectName("pageTitle")
+        self.min_btn = QPushButton("—")
+        self.min_btn.setObjectName("minBtn")
+        self.min_btn.setFixedSize(46, 38)
+        self.min_btn.clicked.connect(self.showMinimized)
+        self.exit_btn = QPushButton("✕")
+        self.exit_btn.setObjectName("exitBtn")
+        self.exit_btn.setFixedSize(46, 38)
+        self.exit_btn.clicked.connect(self.close)
+        top_row.addWidget(self.home_title_label)
+        top_row.addStretch(1)
+        top_row.addWidget(self.min_btn, 0, Qt.AlignRight)
+        top_row.addWidget(self.exit_btn, 0, Qt.AlignRight)
+        outer.addLayout(top_row)
+
+        top = QGridLayout()
+        top.setHorizontalSpacing(12)
+        top.setVerticalSpacing(12)
+        outer.addLayout(top)
+
+        self.level_card = ClickableMetricCard("level", "\u6db2\u4f4d", "m / \u8bbe\u5907\u5355\u4f4d")
+        self.temp_card = ClickableMetricCard("temp", "\u6c34\u6e29", "\u2103")
+        self.flow_card = ClickableMetricCard("flow", "\u6d41\u901f", "L/min")
+        self.total_flow_card = ClickableMetricCard("total_flow", "\u7d2f\u8ba1\u6d41\u91cf", "L")
+        for card in [self.level_card, self.temp_card, self.flow_card, self.total_flow_card]:
+            card.clicked.connect(self.open_trend_page)
+        top.addWidget(self.level_card, 0, 0)
+        top.addWidget(self.temp_card, 0, 1)
+        top.addWidget(self.flow_card, 0, 2)
+        top.addWidget(self.total_flow_card, 0, 3)
+
+        lower = QHBoxLayout()
+        lower.setSpacing(12)
+        outer.addLayout(lower, 1)
+
+        sys_group = QGroupBox(TXT["sys_title"])
+        sys_layout = QGridLayout(sys_group)
+        sys_layout.setHorizontalSpacing(12)
+        sys_layout.setVerticalSpacing(8)
+        self.net_status_val = QLabel(TXT["unknown"])
+        self.signal_strength_val = QLabel("--")
+        self.cpu_usage_val = QLabel("--")
+        self.mem_used_val = QLabel("--")
+        self.mem_free_val = QLabel("--")
+        self.camera_status_val = QLabel(TXT["unknown"])
+        sys_layout.addWidget(QLabel(TXT["net_status"]), 0, 0)
+        sys_layout.addWidget(self.net_status_val, 0, 1)
+        sys_layout.addWidget(QLabel(TXT["signal_strength"]), 1, 0)
+        sys_layout.addWidget(self.signal_strength_val, 1, 1)
+        sys_layout.addWidget(QLabel(TXT["cpu_usage"]), 2, 0)
+        sys_layout.addWidget(self.cpu_usage_val, 2, 1)
+        sys_layout.addWidget(QLabel(TXT["mem_used"]), 3, 0)
+        sys_layout.addWidget(self.mem_used_val, 3, 1)
+        sys_layout.addWidget(QLabel(TXT["tf_storage"]), 4, 0)
+        sys_layout.addWidget(self.mem_free_val, 4, 1)
+        sys_layout.addWidget(QLabel(TXT["camera_status"]), 5, 0)
+        sys_layout.addWidget(self.camera_status_val, 5, 1)
+        lower.addWidget(sys_group, 3)
+
+        status_group = QGroupBox(TXT["device_status"])
+        status_layout = QGridLayout(status_group)
+        status_layout.setHorizontalSpacing(12)
+        status_layout.setVerticalSpacing(8)
+        for i in range(1, 9):
+            ch = QLabel(f"CH{i}")
+            st = QLabel(TXT["off"])
+            st.setObjectName("relayStatusOff")
+            self.relay_status_summary[i] = st
+            r = (i - 1) // 2
+            c = (i - 1) % 2
+            row = QHBoxLayout()
+            row.addWidget(ch)
+            row.addWidget(st)
+            holder = QWidget()
+            holder.setLayout(row)
+            status_layout.addWidget(holder, r, c)
+        lower.addWidget(status_group, 2)
+
+        footer = QHBoxLayout()
+        footer.setSpacing(10)
+        outer.addLayout(footer)
+        self.btn_start = QPushButton(TXT["start"])
+        self.btn_stop = QPushButton(TXT["stop"])
+        self.btn_all_off = QPushButton(TXT["all_off"])
+        self.btn_start.setToolTip("启动传感器实时采集")
+        self.btn_stop.setToolTip("停止传感器实时采集，不影响继电器状态")
+        self.btn_all_off.setToolTip("立即关闭全部继电器通道")
+        for btn in [self.btn_start, self.btn_stop, self.btn_all_off]:
+            btn.setMinimumHeight(56)
+            footer.addWidget(btn)
+        self.btn_start.clicked.connect(self.start_monitor)
+        self.btn_stop.clicked.connect(self.stop_monitor)
+        self.btn_all_off.clicked.connect(self.all_relays_off)
+        self.footer_info = QLabel(TXT["last_update"] + "--")
+        self.footer_info.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        footer.addWidget(self.footer_info, 1)
+
+    def _build_device_page(self):
+        outer = QVBoxLayout(self.device_page)
+        outer.setContentsMargins(16, 14, 16, 14)
+        outer.setSpacing(12)
+        self._page_header(outer, TXT["menu_device"])
+
+        relay_group = QGroupBox(TXT["relay_control"])
+        relay_layout = QGridLayout(relay_group)
+        relay_layout.setHorizontalSpacing(12)
+        relay_layout.setVerticalSpacing(12)
+        outer.addWidget(relay_group, 1)
+
+        for i in range(1, 9):
+            tile = RelayTile(i)
+            tile.switch.toggled.connect(lambda state, ch=i: self.set_relay(ch, state))
+            self.relay_tiles[i] = tile
+            row = (i - 1) // 4
+            col = (i - 1) % 4
+            relay_layout.addWidget(tile, row, col)
+
+        ops = QHBoxLayout()
+        off_btn = QPushButton(TXT["all_off"])
+        off_btn.setMinimumHeight(44)
+        off_btn.clicked.connect(self.all_relays_off)
+        ops.addWidget(off_btn)
+        ops.addStretch(1)
+        outer.addLayout(ops)
+
+    def _build_ai_page(self):
+        outer = QVBoxLayout(self.ai_page)
+        outer.setContentsMargins(22, 16, 22, 18)
+        outer.setSpacing(10)
+        self._page_header(outer, TXT["menu_ai"])
+
+        self.ai_scroll = QScrollArea()
+        self.ai_scroll.setObjectName("aiScroll")
+        self.ai_scroll.setWidgetResizable(True)
+        self.ai_scroll.setFrameShape(QFrame.NoFrame)
+        self.ai_messages_widget = QWidget()
+        self.ai_messages_widget.setObjectName("aiMessages")
+        self.ai_messages_layout = QVBoxLayout(self.ai_messages_widget)
+        self.ai_messages_layout.setContentsMargins(90, 22, 90, 22)
+        self.ai_messages_layout.setSpacing(14)
+        self.ai_messages_layout.addStretch(1)
+        self.ai_scroll.setWidget(self.ai_messages_widget)
+        outer.addWidget(self.ai_scroll, 1)
+        self.ai_pending_label = None
+        self.add_ai_message("assistant", "你好，我是 AI 助手。可以问我设备运行、数据分析或日常问题。")
+
+        control_row = QHBoxLayout()
+        self.ai_camera_btn = QPushButton(TXT["ai_with_camera"])
+        self.ai_camera_btn.setCheckable(True)
+        self.ai_search_btn = QPushButton(TXT["ai_with_search"])
+        self.ai_search_btn.setCheckable(True)
+        self.ai_search_btn.setChecked(os.getenv("AQUA_LLM_ENABLE_SEARCH", "1").strip().lower() not in {"0", "false", "no", "off"})
+        control_row.addStretch(1)
+        control_row.addWidget(self.ai_camera_btn)
+        control_row.addWidget(self.ai_search_btn)
+        outer.addLayout(control_row)
+
+        input_row = QHBoxLayout()
+        input_row.setSpacing(10)
+        self.ai_question_edit = QLineEdit()
+        self.ai_question_edit.setObjectName("aiQuestionEdit")
+        self.ai_question_edit.setPlaceholderText(TXT["ai_input_placeholder"])
+        self.ai_question_edit.returnPressed.connect(self.ask_ai_text)
+        self.ai_send_btn = QPushButton(TXT["ai_send"])
+        self.ai_send_btn.setObjectName("aiSendBtn")
+        self.ai_send_btn.setMinimumHeight(46)
+        self.ai_send_btn.clicked.connect(self.ask_ai_text)
+        input_row.addWidget(self.ai_question_edit, 1)
+        input_row.addWidget(self.ai_send_btn)
+        outer.addLayout(input_row)
+
+    def _build_log_page(self):
+        outer = QVBoxLayout(self.log_page)
+        outer.setContentsMargins(16, 14, 16, 14)
+        outer.setSpacing(12)
+        self._page_header(outer, TXT["menu_log"])
+
+        group = QGroupBox(TXT["log_title"])
+        layout = QVBoxLayout(group)
+        self.full_log_view = QPlainTextEdit()
+        self.full_log_view.setReadOnly(True)
+        layout.addWidget(self.full_log_view)
+        outer.addWidget(group, 1)
+
+    def _build_data_page(self):
+        outer = QVBoxLayout(self.data_page)
+        outer.setContentsMargins(16, 14, 16, 14)
+        outer.setSpacing(12)
+        self._page_header(outer, TXT["menu_data"])
+
+        action_row = QHBoxLayout()
+        self.data_refresh_btn = QPushButton(TXT["data_refresh"])
+        self.data_refresh_btn.clicked.connect(self.refresh_data_page)
+        self.data_clear_btn = QPushButton(TXT["data_clear"])
+        self.data_clear_btn.clicked.connect(self.clear_database_with_warning)
+        action_row.addWidget(self.data_refresh_btn)
+        action_row.addWidget(self.data_clear_btn)
+        action_row.addStretch(1)
+        outer.addLayout(action_row)
+
+        group = QGroupBox(TXT["data_title"])
+        layout = QVBoxLayout(group)
+        self.data_view = QPlainTextEdit()
+        self.data_view.setReadOnly(True)
+        layout.addWidget(self.data_view)
+        outer.addWidget(group, 1)
+
+    def _build_camera_page(self):
+        outer = QVBoxLayout(self.camera_page)
+        outer.setContentsMargins(16, 14, 16, 14)
+        outer.setSpacing(12)
+        self._page_header(outer, TXT["menu_camera"])
+        group = QGroupBox(TXT["camera_title"])
+        layout = QVBoxLayout(group)
+        self.camera_view = QLabel(TXT["camera_wait"])
+        self.camera_view.setObjectName("cameraWait")
+        self.camera_view.setAlignment(Qt.AlignCenter)
+        self.camera_view.setMinimumSize(640, 360)
+        self.camera_view.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        layout.addWidget(self.camera_view, 1)
+        outer.addWidget(group, 1)
+
+    def _build_setting_page(self):
+        outer = QVBoxLayout(self.setting_page)
+        outer.setContentsMargins(16, 14, 16, 14)
+        outer.setSpacing(12)
+        self._page_header(outer, TXT["menu_setting"])
+        group = QGroupBox(TXT["setting_title"])
+        layout = QVBoxLayout(group)
+        layout.addWidget(QLabel(TXT["setting_home_title_hint"]))
+        title_row = QHBoxLayout()
+        title_row.addWidget(QLabel(TXT["setting_home_title"]))
+        self.home_title_edit = QLineEdit(self.home_title_text)
+        self.home_title_edit.setMaxLength(40)
+        title_row.addWidget(self.home_title_edit, 1)
+        self.save_title_btn = QPushButton(TXT["save"])
+        self.save_title_btn.setMinimumHeight(36)
+        self.save_title_btn.clicked.connect(self.save_home_title)
+        title_row.addWidget(self.save_title_btn)
+        layout.addLayout(title_row)
+        layout.addWidget(QLabel(f"{TXT['db_path']}{self.db_path}"))
+        self.ports_label = QLabel(f"{TXT['ports']} {LEVEL_PORT or '--'}, {TEMP_PORT or '--'}, {RELAY_PORT or '--'}")
+        layout.addWidget(self.ports_label)
+        self.remote_api_label = QLabel("远程 API：未启动")
+        self.remote_api_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        layout.addWidget(self.remote_api_label)
+        layout.addStretch(1)
+        outer.addWidget(group, 1)
+
+    def _build_trend_page(self):
+        outer = QVBoxLayout(self.trend_page)
+        outer.setContentsMargins(16, 14, 16, 14)
+        outer.setSpacing(12)
+
+        top = QHBoxLayout()
+        home_btn = QPushButton(TXT["home_btn"])
+        home_btn.setMinimumHeight(40)
+        home_btn.clicked.connect(lambda: self.goto_page(PAGE_HOME))
+        self.trend_title = QLabel("")
+        self.trend_title.setObjectName("trendTitle")
+        top.addWidget(home_btn, 0)
+        top.addWidget(self.trend_title, 1)
+        outer.addLayout(top)
+
+        range_row = QHBoxLayout()
+        range_row.addWidget(QLabel("\u65f6\u95f4\u7a97\u53e3\uff1a"))
+        self.btn_10m = QPushButton(TXT["trend_10m"])
+        self.btn_1h = QPushButton(TXT["trend_1h"])
+        self.btn_1d = QPushButton(TXT["trend_1d"])
+        for b in [self.btn_10m, self.btn_1h, self.btn_1d]:
+            b.setCheckable(True)
+            b.setMinimumHeight(36)
+            range_row.addWidget(b)
+        self.window_group = QButtonGroup(self)
+        self.window_group.setExclusive(True)
+        self.window_group.addButton(self.btn_10m, 10)
+        self.window_group.addButton(self.btn_1h, 60)
+        self.window_group.addButton(self.btn_1d, 1440)
+        self.btn_1h.setChecked(True)
+        self.window_group.buttonClicked[int].connect(self.change_window_minutes)
+        range_row.addStretch(1)
+        outer.addLayout(range_row)
+
+        self.trend_chart = TrendChartWidget()
+        outer.addWidget(self.trend_chart, 1)
+        hint = QLabel(TXT["trend_hint"])
+        hint.setObjectName("trendHint")
+        outer.addWidget(hint)
+
+    def toggle_sidebar(self):
+        self.sidebar.setFixedWidth(240)
+
+    def toggle_nav_group(self):
+        self.nav_sub_wrap.show()
+
+    def _sync_sidebar_mode(self):
+        self.sidebar.setFixedWidth(240)
+        self.nav_sub_wrap.show()
+        for btn in self.nav_buttons.values():
+            btn.show()
+
+    def goto_page(self, idx):
+        self.stack.setCurrentIndex(idx)
+        if idx == PAGE_DATA:
+            self.refresh_data_page()
+
+    def _find_logo_path(self):
+        base = os.path.dirname(os.path.abspath(__file__))
+        for rel in LOGO_CANDIDATES:
+            p = os.path.join(base, rel)
+            if os.path.exists(p):
+                return p
+        return None
+
+    def _load_ui_config(self):
+        try:
+            if os.path.exists(self.ui_config_path):
+                with open(self.ui_config_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    return data
+        except Exception:
+            pass
+        return {}
+
+    def _save_ui_config(self):
+        try:
+            with open(self.ui_config_path, "w", encoding="utf-8") as f:
+                json.dump(self.ui_config, f, ensure_ascii=False, indent=2)
+            return True
+        except Exception:
+            return False
+
+    def _build_llm_provider(self):
+        base_url = os.getenv("AQUA_LLM_BASE_URL", "").strip() or DEFAULT_QWEN_BASE_URL
+        api_key = (
+            os.getenv("AQUA_LLM_API_KEY", "").strip()
+            or os.getenv("QWEN_API_KEY", "").strip()
+            or os.getenv("DASHSCOPE_API_KEY", "").strip()
+        )
+        model = (
+            os.getenv("AQUA_LLM_MODEL", "").strip()
+            or os.getenv("QWEN_MODEL", "").strip()
+            or DEFAULT_QWEN_MODEL
+        )
+        if base_url and api_key and model:
+            timeout_sec = int(os.getenv("AQUA_LLM_TIMEOUT_SEC", "18"))
+            max_tokens = int(os.getenv("AQUA_LLM_MAX_TOKENS", "180"))
+            return OpenAICompatibleProvider(base_url, api_key, model, timeout_sec=timeout_sec, max_tokens=max_tokens)
+        return None
+
+    def start_remote_api(self):
+        enabled = os.getenv("AQUA_REMOTE_API_ENABLE", "1").strip().lower() not in {"0", "false", "no", "off"}
+        if not enabled:
+            self.append_log("远程 API 未启用")
+            return
+        try:
+            self.remote_api = RemoteApiServer(self)
+            self.remote_api.start()
+            self.append_log(f"远程 API 已启动：http://{self.remote_api.host}:{self.remote_api.port}")
+            self.append_log(f"远程 API Token：{self.remote_api.token}")
+            if hasattr(self, "remote_api_label"):
+                self.remote_api_label.setText(
+                    f"远程 API：http://{self.remote_api.host}:{self.remote_api.port}    Token：{self.remote_api.token}"
+                )
+        except Exception as exc:
+            self.remote_api = None
+            self.append_log(f"远程 API 启动失败：{exc}")
+            if hasattr(self, "remote_api_label"):
+                self.remote_api_label.setText(f"远程 API：启动失败：{exc}")
+
+    def remote_status_snapshot(self):
+        return {
+            "ts": int(time.time()),
+            "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "monitoring": self.monitoring,
+            "sensors": {
+                "level": self.latest_data.get("level"),
+                "temp": self.latest_data.get("temp"),
+                "flow": self.latest_data.get("flow"),
+                "total_flow": self.latest_data.get("total_flow"),
+                "last_update": self.latest_data.get("ts_text", "--"),
+            },
+            "relay": {str(ch): self.relay_states.get(ch, False) for ch in range(1, 9)},
+            "system": {
+                "network": self.net_status_val.text() if hasattr(self, "net_status_val") else "",
+                "signal": self.signal_strength_val.text() if hasattr(self, "signal_strength_val") else "",
+                "cpu": self.cpu_usage_val.text() if hasattr(self, "cpu_usage_val") else "",
+                "memory": self.mem_used_val.text() if hasattr(self, "mem_used_val") else "",
+                "disk": self.mem_free_val.text() if hasattr(self, "mem_free_val") else "",
+                "camera": self.camera_status_val.text() if hasattr(self, "camera_status_val") else "",
+            },
+            "ports": {
+                "level": LEVEL_PORT or "",
+                "temp": TEMP_PORT or "",
+                "relay": RELAY_PORT or "",
+            },
+        }
+
+    def remote_camera_snapshot_path(self):
+        if self.camera_snapshot_path and os.path.exists(self.camera_snapshot_path):
+            return self.camera_snapshot_path
+        return ""
+
+    def _apply_logo_icon(self):
+        logo_path = self._find_logo_path()
+        if logo_path is None:
+            return
+        pm = QPixmap(logo_path)
+        if pm.isNull():
+            return
+        img = pm.toImage().convertToFormat(QImage.Format_ARGB32)
+        h = img.height()
+        w = img.width()
+        for y in range(h):
+            for x in range(w):
+                c = img.pixelColor(x, y)
+                # Make white/near-white background transparent.
+                if c.red() > 235 and c.green() > 235 and c.blue() > 235:
+                    c.setAlpha(0)
+                    img.setPixelColor(x, y, c)
+        scaled = QPixmap.fromImage(img).scaled(34, 34, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        self.logo_btn.setText("")
+        self.logo_btn.setIconSize(scaled.size())
+        self.logo_btn.setIcon(QIcon(scaled))
+
+    def open_voice_overlay(self):
+        if self.voice_overlay is not None and self.voice_overlay.isVisible():
+            return
+        self.voice_overlay = VoiceEffectOverlay(self)
+        w = min(680, int(self.width() * 0.66))
+        h = min(360, int(self.height() * 0.54))
+        x = (self.width() - w) // 2
+        y = (self.height() - h) // 2
+        self.voice_overlay.setGeometry(x, y, w, h)
+        self.voice_overlay.closed.connect(self.on_voice_overlay_closed)
+        self.voice_overlay.show()
+        self.voice_controller.start(timeout_sec=15)
+
+    def on_voice_overlay_closed(self):
+        self.voice_controller.stop()
+        self.voice_overlay = None
+
+    def on_voice_status(self, text):
+        if self.voice_overlay is not None and self.voice_overlay.isVisible():
+            self.voice_overlay.set_status(text)
+        self.append_log(f"AI语音：{text}")
+
+    def on_voice_recognized(self, text):
+        self.last_voice_text = text
+        if self.voice_overlay is not None and self.voice_overlay.isVisible():
+            self.voice_overlay.set_result(f"我听到：{text}")
+        self.append_log(f"语音识别：{text}")
+
+    def on_voice_answered(self, text):
+        if self.voice_overlay is not None and self.voice_overlay.isVisible():
+            self.voice_overlay.set_result(text)
+        self.append_log(f"AI回答：{text}")
+
+    def on_voice_level_changed(self, level):
+        if self.voice_overlay is not None and self.voice_overlay.isVisible():
+            self.voice_overlay.set_level(level)
+
+    def on_voice_command(self, cmd):
+        action = cmd.get("action")
+        if action == "relay":
+            ch = int(cmd.get("channel", 0))
+            state = bool(cmd.get("state", False))
+            if RELAY_CHANNEL_MIN <= ch <= RELAY_CHANNEL_MAX:
+                self.set_relay(ch, state)
+        elif action == "all_off":
+            self.all_relays_off()
+        if self.voice_overlay is not None and self.voice_overlay.isVisible():
+            heard = f"我听到：{self.last_voice_text}\n" if self.last_voice_text else ""
+            if action == "relay":
+                ch = int(cmd.get("channel", 0))
+                state = bool(cmd.get("state", False))
+                self.voice_overlay.set_result(f"{heard}已执行：CH{ch} {'开启' if state else '关闭'}")
+            elif action == "all_off":
+                self.voice_overlay.set_result(f"{heard}已执行：全部继电器关闭")
+
+    def save_home_title(self):
+        new_title = self.home_title_edit.text().strip()
+        if not new_title:
+            new_title = TXT["header_title"]
+        self.home_title_text = new_title
+        self.home_title_label.setText(new_title)
+        self.ui_config["home_title"] = new_title
+        if self._save_ui_config():
+            self.append_log(f"{TXT['save_ok']}：{new_title}")
+        else:
+            QMessageBox.warning(self, TXT["tip"], TXT["save_fail"])
+
+    def _apply_style(self):
+        QApplication.instance().setFont(QFont("Noto Sans CJK SC", 11))
+        self.setStyleSheet(
+            """
+            QMainWindow { background-color: #e9f1f6; }
+            QFrame#sidebar {
+                background: #101b3a;
+                border-top-right-radius: 14px;
+                border-bottom-right-radius: 14px;
+            }
+            QPushButton#logoBtn {
+                background: transparent;
+                color: #ffffff;
+                font-size: 20px;
+                font-weight: 800;
+                border-radius: 22px;
+                border: 1px solid rgba(255,255,255,0.15);
+                text-align: center;
+            }
+            QPushButton#logoBtn:hover { background: rgba(255,255,255,0.08); }
+            QPushButton#collapseBtn {
+                background: #ecf2ff;
+                color: #12203f;
+                border: none;
+                border-radius: 8px;
+                font-size: 14px;
+                font-weight: 700;
+            }
+            QPushButton#exitBtn {
+                background: #e53935;
+                color: #ffffff;
+                border-radius: 10px;
+                font-size: 20px;
+                font-weight: 700;
+                border: none;
+                padding: 0;
+            }
+            QPushButton#exitBtn:hover { background: #d92d20; }
+            QPushButton#minBtn {
+                background: #64748b;
+                color: #ffffff;
+                border-radius: 10px;
+                font-size: 20px;
+                font-weight: 700;
+                border: none;
+                padding: 0;
+            }
+            QPushButton#minBtn:hover { background: #475569; }
+            QPushButton#navGroupBtn, QPushButton#navSubBtn, QPushButton#quickNavBtn {
+                background: transparent;
+                color: #f3f7ff;
+                border: none;
+                border-radius: 8px;
+                text-align: left;
+                padding: 8px 10px;
+                font-size: 15px;
+            }
+            QPushButton#navGroupBtn:hover, QPushButton#navSubBtn:hover, QPushButton#quickNavBtn:hover {
+                background: #e6ebf7;
+                color: #132247;
+            }
+            QPushButton#navSubBtn {
+                min-height: 36px;
+                font-weight: 700;
+            }
+            QPushButton#quickNavBtn {
+                text-align: center;
+                font-size: 18px;
+                padding: 0;
+            }
+            QLabel#pageTitle {
+                font-size: 28px;
+                font-weight: 700;
+                color: #102a43;
+            }
+            QLabel#trendTitle {
+                font-size: 24px;
+                font-weight: 700;
+                color: #102a43;
+            }
+            QLabel#trendHint { color: #486581; font-size: 13px; }
+            QLabel#cameraWait { font-size: 22px; color: #486581; padding: 30px; }
+            QFrame#metricCard { background: #ffffff; border: 1px solid #d9e2ec; border-radius: 12px; }
+            QFrame#metricCard:hover { border: 2px solid #0b7285; }
+            QLabel#cardTitle { color: #486581; font-size: 16px; font-weight: 600; }
+            QLabel#cardValue { color: #102a43; font-size: 32px; font-weight: 700; }
+            QLabel#cardUnit { color: #627d98; font-size: 14px; }
+            QLabel#cardStatus { color: #334e68; font-size: 13px; }
+            QLabel#cardHint { color: #0b7285; font-size: 12px; }
+            QFrame#relayTile { border: 1px solid #d9e2ec; border-radius: 10px; background: #f9fbfc; }
+            QLabel#relayChannel { font-size: 15px; font-weight: 700; color: #102a43; }
+            QLabel#relayStatusOff { font-size: 14px; color: #9f1239; font-weight: 700; }
+            QLabel#relayStatusOn { font-size: 14px; color: #166534; font-weight: 700; }
+            QGroupBox {
+                font-size: 16px; font-weight: 600; color: #102a43;
+                border: 1px solid #bcccdc; border-radius: 12px; margin-top: 8px; background: #ffffff;
+            }
+            QGroupBox::title { subcontrol-origin: margin; left: 12px; padding: 0 6px; }
+            QPushButton {
+                background-color: #0b7285; color: #ffffff; border: none; border-radius: 10px;
+                font-size: 15px; font-weight: 700; padding: 8px 12px;
+            }
+            QPushButton:checked { background-color: #0f5f6b; }
+            QPushButton:pressed { background-color: #0f5f6b; }
+            QPlainTextEdit {
+                background: #0f172a; color: #e2e8f0; border-radius: 8px;
+                font-family: "Consolas"; font-size: 12px;
+            }
+            QPlainTextEdit#aiChatView {
+                background: #ffffff;
+                color: #102a43;
+                border: 1px solid #d9e2ec;
+                border-radius: 10px;
+                padding: 14px;
+                font-family: "Noto Sans CJK SC";
+                font-size: 15px;
+            }
+            QScrollArea#aiScroll {
+                background: #ffffff;
+                border: 1px solid #d9e2ec;
+                border-radius: 14px;
+            }
+            QWidget#aiMessages { background: #ffffff; }
+            QLabel#aiBubbleUser {
+                background: #dbeafe;
+                color: #0f172a;
+                border: 1px solid #bfdbfe;
+                border-radius: 14px;
+                padding: 12px 14px;
+                font-size: 15px;
+                line-height: 1.45;
+            }
+            QLabel#aiBubbleAssistant {
+                background: #f8fafc;
+                color: #0f172a;
+                border: 1px solid #e2e8f0;
+                border-radius: 14px;
+                padding: 12px 14px;
+                font-size: 15px;
+                line-height: 1.45;
+            }
+            QLineEdit#aiQuestionEdit {
+                background: #ffffff;
+                color: #102a43;
+                border: 1px solid #bcccdc;
+                border-radius: 18px;
+                min-height: 48px;
+                padding: 0 18px;
+                font-size: 15px;
+            }
+            QPushButton#aiSendBtn {
+                min-width: 86px;
+                min-height: 48px;
+                border-radius: 18px;
+            }
+            """
+        )
+
+    def add_ai_message(self, role, text):
+        if not hasattr(self, "ai_messages_layout"):
+            return None
+        bubble = QLabel(text)
+        bubble.setWordWrap(True)
+        bubble.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        bubble.setObjectName("aiBubbleUser" if role == "user" else "aiBubbleAssistant")
+        bubble.setMaximumWidth(760)
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        if role == "user":
+            row.addStretch(1)
+            row.addWidget(bubble, 0, Qt.AlignRight)
+        else:
+            row.addWidget(bubble, 0, Qt.AlignLeft)
+            row.addStretch(1)
+        holder = QWidget()
+        holder.setLayout(row)
+        insert_at = max(0, self.ai_messages_layout.count() - 1)
+        self.ai_messages_layout.insertWidget(insert_at, holder)
+        QTimer.singleShot(0, lambda: self.ai_scroll.verticalScrollBar().setValue(self.ai_scroll.verticalScrollBar().maximum()))
+        return bubble
+
+    def append_log(self, text):
+        line = f"[{datetime.now().strftime('%H:%M:%S')}] {text}"
+        self.full_log_view.appendPlainText(line)
+        if ("失败" in text) or ("错误" in text) or ("告警" in text):
+            if ("初始化失败" in text) or ("读取失败" in text):
+                return
+            key = text.split("：")[0]
+            if key not in self.warned_alert_keys:
+                self.warned_alert_keys.add(key)
+                QMessageBox.warning(self, TXT["tip"], text)
+
+    def ask_ai_text(self):
+        question = self.ai_question_edit.text().strip()
+        if not question:
+            self.add_ai_message("assistant", TXT["ai_answer_empty"])
+            return
+        if self.llm_provider is None:
+            self.add_ai_message("assistant", TXT["ai_answer_no_provider"])
+            return
+        include_camera = self.ai_camera_btn.isChecked()
+        enable_search = self.ai_search_btn.isChecked() and not include_camera
+        self.ai_send_btn.setEnabled(False)
+        self.ai_question_edit.clear()
+        self.add_ai_message("user", question)
+        self.ai_pending_label = self.add_ai_message("assistant", TXT["ai_answer_wait"])
+        self.append_log(f"AI文字提问：{question}")
+
+        def worker():
+            image_path = None
+            try:
+                if include_camera:
+                    image_path = self.capture_camera_snapshot_for_ai()
+                answer = self.llm_provider.chat(question, image_path=image_path, enable_search=enable_search)
+                if not answer:
+                    raise RuntimeError("API未返回有效内容")
+                self.ai_answer_ready.emit(question, answer)
+            except Exception as exc:
+                self.ai_answer_error.emit(str(exc))
+            finally:
+                if image_path:
+                    try:
+                        os.remove(image_path)
+                    except Exception:
+                        pass
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def on_ai_answer_ready(self, question, answer):
+        self.ai_send_btn.setEnabled(True)
+        if self.ai_pending_label is not None:
+            self.ai_pending_label.setText(answer)
+            self.ai_pending_label = None
+        else:
+            self.add_ai_message("assistant", answer)
+        self.ai_scroll.verticalScrollBar().setValue(self.ai_scroll.verticalScrollBar().maximum())
+        self.append_log(f"AI文字回答：{answer[:120]}")
+
+    def on_ai_answer_error(self, message):
+        self.ai_send_btn.setEnabled(True)
+        text = f"AI请求失败：{message}"
+        if self.ai_pending_label is not None:
+            self.ai_pending_label.setText(text)
+            self.ai_pending_label = None
+        else:
+            self.add_ai_message("assistant", text)
+        self.ai_scroll.verticalScrollBar().setValue(self.ai_scroll.verticalScrollBar().maximum())
+        self.append_log(f"AI文字请求失败：{message}")
+
+    def _init_devices(self):
+        global LEVEL_PORT, TEMP_PORT, RELAY_PORT
+        candidates = list_modbus_ports()
+        try:
+            setup_flow_sensor()
+            self.flow_card.status.setText(TXT["online"])
+            self.append_log(f"{TXT['flow_init_ok']}，GPIO={FLOW_PIN}，后端={flow_backend}，边沿={FLOW_EDGE}，轮询={FLOW_POLL_INTERVAL_SEC}s")
+        except Exception as exc:
+            self.flow_card.status.setText(TXT["init_failed"])
+            self.append_log(f"{TXT['flow_init_fail']}：{exc}")
+
+        try:
+            LEVEL_PORT, level_value = detect_level_port(candidates)
+            self.level_sensor = create_level_sensor()
+            self.level_card.value.setText(f"{level_value:.2f}")
+            self.level_card.status.setText(TXT["online"])
+            self.append_log(f"{TXT['level_init_ok']}，{LEVEL_PORT}，{TXT['addr']}={LEVEL_ADDR}")
+        except Exception as exc:
+            self.level_card.status.setText(TXT["init_failed"])
+            self.append_log(f"{TXT['level_init_fail']}：{exc}")
+
+        try:
+            TEMP_PORT, temp_value = detect_temp_port(candidates, prefer_not=LEVEL_PORT)
+            self.temp_sensor = create_temp_sensor()
+            self.temp_card.value.setText(f"{temp_value:.1f}")
+            self.temp_card.status.setText(TXT["online"])
+            self.append_log(f"{TXT['temp_init_ok']}，{TEMP_PORT}，{TXT['addr']}={TEMP_ADDR}")
+        except Exception as exc:
+            self.temp_card.status.setText(TXT["init_failed"])
+            self.append_log(f"{TXT['temp_init_fail']}：{exc}")
+
+        try:
+            RELAY_PORT = resolve_relay_port([LEVEL_PORT, TEMP_PORT])
+            self.relay = create_relay()
+            self.append_log(f"{TXT['relay_init_ok']}，{RELAY_PORT}，{TXT['addr']}={RELAY_ADDR}")
+        except Exception as exc:
+            self.append_log(f"{TXT['relay_init_fail']}：{exc}")
+
+        if hasattr(self, "ports_label"):
+            self.ports_label.setText(f"{TXT['ports']} {LEVEL_PORT or '--'}, {TEMP_PORT or '--'}, {RELAY_PORT or '--'}")
+        self.refresh_relay_labels()
+        self.refresh_monitor_buttons()
+
+    def start_monitor(self):
+        if self.monitoring:
+            self.append_log(TXT["already_running"])
+            return
+        self.monitoring = True
+        self.refresh_monitor_buttons()
+        self.worker_thread = QThread()
+        self.worker = SensorWorker(self.level_sensor, self.temp_sensor)
+        self.worker.moveToThread(self.worker_thread)
+        self.worker_thread.started.connect(self.worker.run)
+        self.worker.data_updated.connect(self.on_data_updated)
+        self.worker.log.connect(self.append_log)
+        self.worker.finished.connect(self.worker_thread.quit)
+        self.worker.finished.connect(self.worker.deleteLater)
+        self.worker_thread.finished.connect(self.worker_thread.deleteLater)
+        self.worker_thread.start()
+        self.append_log(TXT["started"])
+
+    def stop_monitor(self):
+        if not self.monitoring:
+            self.refresh_monitor_buttons()
+            return
+        self.monitoring = False
+        self.refresh_monitor_buttons()
+        if self.worker is not None:
+            self.worker.stop()
+        if self.worker_thread is not None:
+            self.worker_thread.quit()
+            self.worker_thread.wait(2000)
+        self.worker = None
+        self.worker_thread = None
+        self.append_log(TXT["stopped"])
+
+    def on_data_updated(self, data):
+        self.latest_data = dict(data)
+        self.store.insert(data["ts_unix"], data["level"], data["temp"], data["flow"], data["total_flow"])
+
+        if data["level"] is not None:
+            self.level_card.value.setText(f"{data['level']:.2f}")
+            self.level_card.status.setText(TXT["ok"] if data["level_ok"] else TXT["err"])
+        else:
+            self.level_card.value.setText("--")
+            if self.level_sensor is not None:
+                self.level_card.status.setText(TXT["err"])
+        if data["temp"] is not None:
+            self.temp_card.value.setText(f"{data['temp']:.1f}")
+            self.temp_card.status.setText(TXT["ok"] if data["temp_ok"] else TXT["err"])
+        else:
+            self.temp_card.value.setText("--")
+            if self.temp_sensor is not None:
+                self.temp_card.status.setText(TXT["err"])
+        if data["flow"] is not None:
+            self.flow_card.value.setText(f"{data['flow']:.2f}")
+            self.flow_card.status.setText(TXT["ok"] if data["flow_ok"] else TXT["err"])
+        if data["total_flow"] is not None:
+            self.total_flow_card.value.setText(f"{data['total_flow']:.3f}")
+            self.total_flow_card.status.setText(TXT["acc"])
+
+        self.footer_info.setText(TXT["last_update"] + data["ts_text"])
+        if self.stack.currentIndex() == PAGE_TREND:
+            self.refresh_trend_chart()
+
+    def refresh_relay_labels(self):
+        for ch in range(1, 9):
+            state = self.relay_states[ch]
+            txt = TXT["on"] if state else TXT["off"]
+            obj = "relayStatusOn" if state else "relayStatusOff"
+
+            if ch in self.relay_tiles:
+                tile = self.relay_tiles[ch]
+                tile.status_label.setText(txt)
+                tile.status_label.setObjectName(obj)
+                tile.switch.setChecked(state)
+                tile.status_label.style().unpolish(tile.status_label)
+                tile.status_label.style().polish(tile.status_label)
+
+            if ch in self.relay_status_summary:
+                lb = self.relay_status_summary[ch]
+                lb.setText(txt)
+                lb.setObjectName(obj)
+                lb.style().unpolish(lb)
+                lb.style().polish(lb)
+
+    def refresh_monitor_buttons(self):
+        if hasattr(self, "btn_start"):
+            self.btn_start.setEnabled(not self.monitoring)
+        if hasattr(self, "btn_stop"):
+            self.btn_stop.setEnabled(self.monitoring)
+
+    def set_relay(self, channel, state, source="local", show_errors=True):
+        if self.relay is None:
+            if show_errors:
+                QMessageBox.critical(self, TXT["relay_err"], TXT["relay_not_init"])
+            if channel in self.relay_tiles:
+                self.relay_tiles[channel].switch.setChecked(self.relay_states[channel])
+            return
+        try:
+            relay_set(self.relay, channel, state)
+            self.relay_states[channel] = state
+            self.refresh_relay_labels()
+            prefix = "远程" if source == "remote" else ""
+            self.append_log(f"{prefix}CH{channel} {TXT['on'] if state else TXT['off']}")
+        except Exception as exc:
+            if channel in self.relay_tiles:
+                self.relay_tiles[channel].switch.setChecked(self.relay_states[channel])
+            self.append_log(f"CH{channel} {TXT['err']}：{exc}")
+            if show_errors:
+                QMessageBox.critical(self, TXT["relay_err"], str(exc))
+
+    def all_relays_off(self, source="local", show_errors=True):
+        if self.relay is None:
+            if show_errors:
+                QMessageBox.critical(self, TXT["relay_err"], TXT["relay_not_init"])
+            return
+        failed = []
+        for ch in range(1, 9):
+            try:
+                relay_off(self.relay, ch)
+                self.relay_states[ch] = False
+            except Exception:
+                failed.append(ch)
+        self.refresh_relay_labels()
+        if failed:
+            self.append_log(f"{TXT['part_fail']}：{failed}")
+            if show_errors:
+                QMessageBox.warning(self, TXT["tip"], f"{TXT['failed_list']}：{failed}")
+        else:
+            prefix = "远程" if source == "remote" else ""
+            self.append_log(prefix + TXT["all_off_ok"])
+
+    def open_trend_page(self, metric_key):
+        self.current_trend_key = metric_key
+        self.trend_title.setText(f"{self.metric_titles[metric_key]} {TXT['trend_title_suffix']}")
+        self.refresh_trend_chart()
+        self.goto_page(PAGE_TREND)
+
+    def change_window_minutes(self, minutes):
+        self.current_window_minutes = minutes
+        self.refresh_trend_chart()
+
+    def refresh_trend_chart(self):
+        points = self.store.query_metric(self.current_trend_key, self.current_window_minutes)
+        self.trend_chart.set_data(points)
+
+    def refresh_data_page(self):
+        rows = self.store.query_recent(300)
+        if not rows:
+            self.data_view.setPlainText(TXT["data_empty"])
+            return
+        lines = []
+        header = "time                | level    | temp     | flow     | total_flow"
+        lines.append(header)
+        lines.append("-" * len(header))
+        for ts, level, temp, flow, total_flow in rows:
+            ts_txt = datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
+            lv = "--" if level is None else f"{level:8.3f}"
+            tv = "--" if temp is None else f"{temp:8.3f}"
+            fv = "--" if flow is None else f"{flow:8.3f}"
+            tf = "--" if total_flow is None else f"{total_flow:10.3f}"
+            lines.append(f"{ts_txt} | {lv} | {tv} | {fv} | {tf}")
+        self.data_view.setPlainText("\n".join(lines))
+
+    def clear_database_with_warning(self):
+        ret = QMessageBox.warning(
+            self,
+            TXT["tip"],
+            TXT["data_clear_confirm"],
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if ret != QMessageBox.Yes:
+            return
+        self.store.clear_all()
+        self.refresh_data_page()
+        if self.stack.currentIndex() == PAGE_TREND:
+            self.refresh_trend_chart()
+        self.append_log(TXT["data_clear"])
+
+    def _find_camera_device(self):
+        env_camera = os.getenv("AQUA_CAMERA_DEVICE", "").strip()
+        if env_camera and os.path.exists(env_camera):
+            return env_camera
+        usb_video = []
+        for dev in sorted(glob.glob("/dev/video*")):
+            name_path = f"/sys/class/video4linux/{os.path.basename(dev)}/name"
+            try:
+                with open(name_path, "r", encoding="utf-8") as f:
+                    name = f.read().strip().lower()
+            except Exception:
+                name = ""
+            if "camera" in name or "usb" in name:
+                usb_video.append(dev)
+        if usb_video:
+            return usb_video[0]
+        return "/dev/video0" if os.path.exists("/dev/video0") else None
+
+    def start_camera(self):
+        device = self._find_camera_device()
+        if not device:
+            if hasattr(self, "camera_view"):
+                self.camera_view.setText(TXT["camera_wait"])
+            return
+        if shutil.which("ffmpeg"):
+            self.start_ffmpeg_camera(device)
+            return
+        if cv2 is None:
+            if not shutil.which("fswebcam"):
+                if hasattr(self, "camera_view"):
+                    self.camera_view.setText("未安装 OpenCV/fswebcam，无法显示 USB 摄像头")
+                return
+            self.camera_device = device
+            self.camera_timer = QTimer(self)
+            self.camera_timer.timeout.connect(self.update_camera_snapshot)
+            self.camera_timer.start(1000)
+            self.append_log(f"USB 摄像头初始化成功，{device}（fswebcam）")
+            return
+        try:
+            index = int(os.path.basename(device).replace("video", ""))
+        except ValueError:
+            index = 0
+        cap = cv2.VideoCapture(index, cv2.CAP_V4L2)
+        if not cap.isOpened():
+            cap.release()
+            if hasattr(self, "camera_view"):
+                self.camera_view.setText(f"摄像头打开失败：{device}")
+            return
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+        self.camera_capture = cap
+        self.camera_device = device
+        self.camera_timer = QTimer(self)
+        self.camera_timer.timeout.connect(self.update_camera_frame)
+        self.camera_timer.start(80)
+        self.append_log(f"USB 摄像头初始化成功，{device}")
+
+    def start_ffmpeg_camera(self, device):
+        self.camera_device = device
+        self.camera_frame_buffer = bytearray()
+        self.camera_frame_size = CAMERA_WIDTH * CAMERA_HEIGHT * 3
+        self.camera_process = QProcess(self)
+        self.camera_process.setProcessChannelMode(QProcess.SeparateChannels)
+        self.camera_process.readyReadStandardOutput.connect(self.read_camera_frames)
+        self.camera_process.readyReadStandardError.connect(self.read_camera_errors)
+        args = [
+            "-loglevel",
+            "warning",
+            "-f",
+            "v4l2",
+            "-input_format",
+            "mjpeg",
+            "-video_size",
+            f"{CAMERA_WIDTH}x{CAMERA_HEIGHT}",
+            "-framerate",
+            str(CAMERA_FPS),
+            "-i",
+            device,
+            "-an",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "pipe:1",
+        ]
+        self.camera_process.start("ffmpeg", args)
+        if not self.camera_process.waitForStarted(1500):
+            self.camera_view.setText(f"摄像头启动失败：{device}")
+            self.camera_process = None
+            return
+        self.append_log(f"USB 摄像头实时画面启动成功，{device}，{CAMERA_WIDTH}x{CAMERA_HEIGHT}@{CAMERA_FPS}")
+
+    def read_camera_frames(self):
+        if self.camera_process is None:
+            return
+        self.camera_frame_buffer.extend(bytes(self.camera_process.readAllStandardOutput()))
+        while len(self.camera_frame_buffer) >= self.camera_frame_size:
+            frame = bytes(self.camera_frame_buffer[: self.camera_frame_size])
+            del self.camera_frame_buffer[: self.camera_frame_size]
+            image = QImage(frame, CAMERA_WIDTH, CAMERA_HEIGHT, CAMERA_WIDTH * 3, QImage.Format_RGB888).copy()
+            pixmap = QPixmap.fromImage(image)
+            self.camera_view.setPixmap(
+                pixmap.scaled(self.camera_view.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            )
+
+    def read_camera_errors(self):
+        # Keep stderr drained so ffmpeg cannot block on a full pipe.
+        if self.camera_process is not None:
+            _ = self.camera_process.readAllStandardError()
+
+    def update_camera_snapshot(self):
+        if not self.camera_device:
+            return
+        cmd = [
+            "fswebcam",
+            "-q",
+            "-d",
+            self.camera_device,
+            "-r",
+            "640x480",
+            "--no-banner",
+            self.camera_snapshot_path,
+        ]
+        try:
+            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
+        except Exception:
+            return
+        pixmap = QPixmap(self.camera_snapshot_path)
+        if pixmap.isNull():
+            return
+        self.camera_view.setPixmap(
+            pixmap.scaled(self.camera_view.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        )
+
+    def update_camera_frame(self):
+        if self.camera_capture is None:
+            return
+        ok, frame = self.camera_capture.read()
+        if not ok or frame is None:
+            return
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        h, w, ch = rgb.shape
+        image = QImage(rgb.data, w, h, ch * w, QImage.Format_RGB888).copy()
+        pixmap = QPixmap.fromImage(image)
+        self.camera_view.setPixmap(
+            pixmap.scaled(self.camera_view.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        )
+
+    def capture_camera_snapshot_for_ai(self):
+        fd, path = tempfile.mkstemp(prefix="aqua_camera_ai_", suffix=".jpg")
+        os.close(fd)
+        if self.camera_capture is not None and cv2 is not None:
+            ok, frame = self.camera_capture.read()
+            if ok:
+                cv2.imwrite(path, frame)
+                return path
+        if hasattr(self, "camera_view"):
+            pixmap = self.camera_view.pixmap()
+            if pixmap is not None and not pixmap.isNull():
+                pixmap.save(path, "JPG", 88)
+                return path
+        if self.camera_device and shutil.which("ffmpeg"):
+            cmd = [
+                "ffmpeg", "-y", "-loglevel", "error", "-f", "v4l2", "-i", self.camera_device,
+                "-frames:v", "1", "-q:v", "3", path,
+            ]
+            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4)
+            if os.path.exists(path) and os.path.getsize(path) > 0:
+                return path
+        try:
+            os.remove(path)
+        except Exception:
+            pass
+        return None
+
+    def stop_camera(self):
+        if self.camera_process is not None:
+            try:
+                self.camera_process.kill()
+                self.camera_process.waitForFinished(1000)
+            except Exception:
+                pass
+            self.camera_process = None
+        if self.camera_timer is not None:
+            self.camera_timer.stop()
+            self.camera_timer = None
+        if self.camera_capture is not None:
+            try:
+                self.camera_capture.release()
+            except Exception:
+                pass
+            self.camera_capture = None
+
+    def update_system_status(self):
+        self.net_status_val.setText(self._get_network_status())
+        self.signal_strength_val.setText(self._get_signal_strength())
+        self.cpu_usage_val.setText(self._get_cpu_usage())
+        mem_used, mem_free = self._get_memory_stats()
+        disk_used, disk_free = self._get_disk_stats()
+        self.mem_used_val.setText(f"{mem_used} / {mem_free}")
+        self.mem_free_val.setText(f"{disk_used} / {disk_free}")
+        self.camera_status_val.setText(self._get_camera_status())
+
+    def _get_network_status(self):
+        state = TXT["disconnected"]
+        if os.path.exists("/sys/class/net/wlan0/operstate"):
+            try:
+                with open("/sys/class/net/wlan0/operstate", "r", encoding="utf-8") as f:
+                    s = f.read().strip()
+                state = TXT["connected"] if s == "up" else TXT["disconnected"]
+            except Exception:
+                state = TXT["unknown"]
+        ssid = self._get_wifi_name()
+        if state == TXT["connected"] and ssid not in ("--", TXT["unknown"]):
+            return f"{state} ({ssid})"
+        return state
+
+    def _get_wifi_name(self):
+        try:
+            out = subprocess.check_output(["iwgetid", "-r"], stderr=subprocess.DEVNULL, text=True).strip()
+            if out:
+                return out
+        except Exception:
+            pass
+        try:
+            out = subprocess.check_output(["nmcli", "-t", "-f", "ACTIVE,SSID", "dev", "wifi"], stderr=subprocess.DEVNULL, text=True)
+            for line in out.splitlines():
+                if line.startswith("yes:"):
+                    ssid = line.split(":", 1)[1].strip()
+                    if ssid:
+                        return ssid
+        except Exception:
+            pass
+        return "--"
+
+    def _get_signal_strength(self):
+        try:
+            with open("/proc/net/wireless", "r", encoding="utf-8") as f:
+                lines = f.readlines()
+            for line in lines:
+                if "wlan0" in line:
+                    parts = line.replace(":", " ").split()
+                    if len(parts) >= 4:
+                        quality = float(parts[2].strip("."))
+                        percent = max(0.0, min(100.0, quality * 100.0 / 70.0))
+                        return f"{percent:.0f}%"
+        except Exception:
+            pass
+        return "--"
+
+    def _get_cpu_usage(self):
+        if psutil is not None:
+            try:
+                return f"{psutil.cpu_percent(interval=0.0):.1f}%"
+            except Exception:
+                pass
+        try:
+            load1 = os.getloadavg()[0]
+            return f"load {load1:.2f}"
+        except Exception:
+            return "--"
+
+    def _get_memory_stats(self):
+        if psutil is not None:
+            try:
+                mem = psutil.virtual_memory()
+                used = mem.total - mem.available
+                return self._fmt_bytes(used), self._fmt_bytes(mem.available)
+            except Exception:
+                return "--", "--"
+        try:
+            with open("/proc/meminfo", "r", encoding="utf-8") as f:
+                lines = f.readlines()
+            vals = {}
+            for line in lines:
+                parts = line.split(":")
+                if len(parts) >= 2:
+                    key = parts[0].strip()
+                    num = parts[1].strip().split()[0]
+                    if num.isdigit():
+                        vals[key] = int(num) * 1024
+            total = vals.get("MemTotal")
+            avail = vals.get("MemAvailable")
+            if total and avail is not None:
+                return self._fmt_bytes(total - avail), self._fmt_bytes(avail)
+        except Exception:
+            pass
+        return "--", "--"
+
+    def _get_disk_stats(self):
+        path = os.path.abspath(os.sep)
+        if psutil is not None:
+            try:
+                disk = psutil.disk_usage(path)
+                return self._fmt_bytes(disk.used), self._fmt_bytes(disk.free)
+            except Exception:
+                pass
+        try:
+            usage = shutil.disk_usage(path)
+            return self._fmt_bytes(usage.used), self._fmt_bytes(usage.free)
+        except Exception:
+            return "--", "--"
+
+    @staticmethod
+    def _fmt_bytes(v):
+        units = ["B", "KB", "MB", "GB", "TB"]
+        n = float(v)
+        idx = 0
+        while n >= 1024 and idx < len(units) - 1:
+            n /= 1024.0
+            idx += 1
+        return f"{n:.1f} {units[idx]}"
+
+    def _get_camera_status(self):
+        if os.path.exists("/dev/video0"):
+            return TXT["connected"]
+        try:
+            out = subprocess.check_output(["vcgencmd", "get_camera"], stderr=subprocess.DEVNULL, text=True)
+            if "detected=1" in out:
+                return TXT["connected"]
+        except Exception:
+            pass
+        return TXT["disconnected"]
+
+    def closeEvent(self, event):
+        self.voice_controller.stop()
+        if self.remote_api is not None:
+            self.remote_api.stop()
+        self.stop_camera()
+        self.stop_monitor()
+        try:
+            self.all_relays_off()
+        except Exception:
+            pass
+        cleanup_flow_sensor()
+        self.store.close()
+        event.accept()
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description=TXT["ui_desc"])
+    parser.add_argument("--fullscreen", action="store_true", help=TXT["fullscreen_help"])
+    return parser.parse_args()
+
+
+def main():
+    args = parse_args()
+    play_startup_music_async()
+    app = QApplication(sys.argv)
+    win = AquaponicsQtWindow(fullscreen=args.fullscreen)
+    win.show()
+    sys.exit(app.exec_())
+
+
+if __name__ == "__main__":
+    main()

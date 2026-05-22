@@ -1,0 +1,29 @@
+.venv/
+__pycache__/
+.pytest_cache/
+.mypy_cache/
+.vscode/
+*.pyc
+*.pyo
+
+# Local secrets
+.env
+qt/.env
+qt/ai_voice_assistant/.env
+
+# Runtime data
+logs/
+*.log
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# Local backups and scratch files
+*.backup_*
+*.good
+.DS_Store
+Thumbs.db
+
+temp_quick_scan.py
