@@ -14,6 +14,9 @@ fi
 : "${AQUA_LLM_MODEL:=qwen3.6-plus}"
 : "${AQUA_LLM_BASE_URL:=https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1}"
 
+export QT_IM_MODULE="${QT_IM_MODULE:-ibus}"
+export GTK_IM_MODULE="${GTK_IM_MODULE:-ibus}"
+export XMODIFIERS="${XMODIFIERS:-@im=ibus}"
 
 PY_BIN="python3"
 if [[ -x ".venv/bin/python" ]]; then

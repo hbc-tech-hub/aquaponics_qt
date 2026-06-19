@@ -19,6 +19,10 @@ import wave
 from datetime import datetime
 from urllib.parse import parse_qs, urlparse
 
+os.environ.setdefault("QT_IM_MODULE", "ibus")
+os.environ.setdefault("GTK_IM_MODULE", "ibus")
+os.environ.setdefault("XMODIFIERS", "@im=ibus")
+
 try:
     import audioop
 except Exception:
@@ -34,23 +38,28 @@ try:
     import lgpio
 except Exception:
     lgpio = None
-from PyQt5.QtCore import QObject, QPointF, QProcess, QSize, Qt, QThread, QTimer, pyqtSignal
+from PyQt5.QtCore import QEvent, QObject, QPointF, QProcess, QSize, Qt, QThread, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor, QFont, QIcon, QImage, QPainter, QPen, QPixmap
 from PyQt5.QtWidgets import (
     QApplication,
     QButtonGroup,
+    QDialog,
+    QFormLayout,
     QFrame,
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QInputDialog,
     QMainWindow,
     QMenu,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
+    QScroller,
+    QScrollerProperties,
     QSizePolicy,
     QStackedWidget,
     QVBoxLayout,
@@ -73,10 +82,11 @@ else:
     SR_IMPORT_ERROR = None
 try:
     import dashscope
-    from dashscope.audio.asr import Recognition
+    from dashscope.audio.asr import Recognition, RecognitionCallback
 except Exception as exc:
     dashscope = None
     Recognition = None
+    RecognitionCallback = object
     DASHSCOPE_IMPORT_ERROR = exc
 else:
     DASHSCOPE_IMPORT_ERROR = None
@@ -133,6 +143,14 @@ RELAY_ACTIVE_HIGH = False
 # True means relay COM is wired to NC contact.
 # In this case, user-level ON/OFF semantics are inverted at contact side.
 RELAY_CONTACT_NC = True
+PUMP_RELAY_CHANNEL = int(os.getenv("AQUA_PUMP_RELAY_CHANNEL", "1"))
+AERATOR_RELAY_CHANNEL = int(os.getenv("AQUA_AERATOR_RELAY_CHANNEL", "2"))
+LIGHT_RELAY_CHANNELS = [
+    int(ch)
+    for ch in os.getenv("AQUA_LIGHT_RELAY_CHANNELS", "3,4,5").replace(";", ",").split(",")
+    if ch.strip().isdigit()
+]
+MIN_PUMP_LEVEL = float(os.getenv("AQUA_MIN_PUMP_LEVEL", "0.30"))
 FLOW_PULSES_PER_LPM = 6.6
 FLOW_DEBOUNCE_SEC = 0.0005
 FLOW_EDGE = os.getenv("AQUA_FLOW_EDGE", "rising").strip().lower()
@@ -437,6 +455,7 @@ TXT = {
     "menu_device": "\u8bbe\u5907\u63a7\u5236",
     "menu_ai": "AI\u52a9\u624b",
     "menu_log": "\u8fd0\u884c\u65e5\u5fd7",
+    "menu_alert": "\u544a\u8b66\u4e2d\u5fc3",
     "menu_data": "\u67e5\u770b\u6570\u636e",
     "menu_camera": "\u6444\u50cf\u5934\u753b\u9762",
     "menu_setting": "\u8bbe\u7f6e",
@@ -453,6 +472,9 @@ TXT = {
     "ai_answer_wait": "\u6b63\u5728\u8bf7\u6c42\u5343\u95ee...",
     "ai_answer_empty": "\u8bf7\u5148\u8f93\u5165\u95ee\u9898",
     "ai_answer_no_provider": "AI API\u672a\u914d\u7f6e\uff0c\u8bf7\u68c0\u67e5AQUA_LLM_API_KEY",
+    "ai_keyboard": "\u952e\u76d8",
+    "ai_lang_zh": "\u4e2d\u6587",
+    "ai_lang_en": "English",
     "camera_title": "\u6444\u50cf\u5934\u753b\u9762\uff08\u4fdd\u7559\uff09",
     "camera_wait": "\u5f53\u524d\u6444\u50cf\u5934\u672a\u63a5\u5165",
     "setting_title": "\u8bbe\u7f6e",
@@ -469,6 +491,24 @@ TXT = {
     "sys_title": "\u7cfb\u7edf\u72b6\u6001",
     "net_status": "\u7f51\u7edc\u8fde\u63a5\uff1a",
     "wifi_name": "WiFi\u540d\u79f0\uff1a",
+    "wifi_config": "WiFi\u914d\u7f6e",
+    "wifi_ssid": "WiFi\u540d\u79f0",
+    "wifi_password": "WiFi\u5bc6\u7801",
+    "wifi_connect": "\u8fde\u63a5WiFi",
+    "wifi_connecting": "\u6b63\u5728\u8fde\u63a5WiFi...",
+    "wifi_refresh": "\u5237\u65b0",
+    "wifi_more_settings": "\u66f4\u591a Wi-Fi \u8bbe\u7f6e",
+    "wifi_disconnect": "\u65ad\u5f00\u8fde\u63a5",
+    "wifi_connected_secure": "\u5df2\u8fde\u63a5\uff0c\u5b89\u5168",
+    "wifi_secured": "\u5b89\u5168",
+    "wifi_open": "\u5f00\u653e\u7f51\u7edc",
+    "wifi_scan_failed": "WiFi\u626b\u63cf\u5931\u8d25",
+    "wifi_auth_refresh": "\u6388\u6743\u5237\u65b0",
+    "wifi_auth_hint": "\u7cfb\u7edf\u9700\u8981\u6388\u6743\u624d\u80fd\u641c\u7d22\u9644\u8fd1WiFi",
+    "wifi_system_password": "\u8f93\u5165\u7cfb\u7edf\u5bc6\u7801\u7528\u4e8e\u5237\u65b0WiFi\u5217\u8868",
+    "wifi_empty_ssid": "\u8bf7\u8f93\u5165WiFi\u540d\u79f0",
+    "wifi_connected": "WiFi\u5df2\u8fde\u63a5",
+    "wifi_failed": "WiFi\u8fde\u63a5\u5931\u8d25",
     "signal_strength": "\u4fe1\u53f7\u5f3a\u5ea6\uff1a",
     "cpu_usage": "CPU\u5360\u7528\uff1a",
     "mem_used": "\u5185\u5b58\u5df2\u7528\uff1a",
@@ -481,6 +521,28 @@ TXT = {
     "start": "\u5f00\u59cb\u91c7\u96c6",
     "stop": "\u505c\u6b62\u91c7\u96c6",
     "all_off": "\u5168\u90e8\u5173\u95ed",
+    "quick_actions": "\u5feb\u6377\u64cd\u4f5c",
+    "status_overview": "\u72b6\u6001\u603b\u89c8",
+    "system_status_page": "\u7cfb\u7edf\u72b6\u6001",
+    "device_status_page": "\u8bbe\u5907\u72b6\u6001",
+    "one_key_pump": "\u4e00\u952e\u5f00\u6cf5",
+    "one_key_aerator": "\u4e00\u952e\u589e\u6c27",
+    "emergency_stop": "\u7d27\u6025\u505c\u673a",
+    "init_all_devices": "\u521d\u59cb\u5316\u6240\u6709\u8bbe\u5907",
+    "safety_interlock": "\u5b89\u5168\u4e92\u9501",
+    "low_level_pump_lock": "\u4f4e\u6c34\u4f4d\u7981\u6b62\u5f00\u6cf5",
+    "remote_second_confirm": "\u8fdc\u7a0b\u547d\u4ee4\u9700\u4e8c\u6b21\u786e\u8ba4",
+    "no_flow_stop": "\u65e0\u6d41\u91cf\u544a\u8b66\u505c\u673a",
+    "enabled": "\u5df2\u542f\u7528",
+    "blocked": "\u5df2\u963b\u6b62",
+    "alert_center": "\u544a\u8b66\u4e2d\u5fc3",
+    "alert_active": "\u5f53\u524d\u544a\u8b66",
+    "alert_history": "\u8fd1\u671f\u4e8b\u4ef6",
+    "alert_empty": "\u6682\u65e0\u544a\u8b66\u6216\u8fdc\u7a0b\u64cd\u4f5c\u8bb0\u5f55",
+    "home_alert_hint": "\u6700\u8fd1\u544a\u8b66\u548c\u8fdc\u7a0b\u64cd\u4f5c",
+    "sensor_anomaly": "\u4f20\u611f\u5668\u5f02\u5e38",
+    "comm_anomaly": "\u901a\u4fe1\u5f02\u5e38",
+    "remote_control": "\u8fdc\u7a0b\u63a7\u5236",
     "last_update": "\u6700\u540e\u66f4\u65b0\uff1a",
     "online": "\u5728\u7ebf",
     "init_failed": "\u521d\u59cb\u5316\u5931\u8d25",
@@ -509,6 +571,9 @@ TXT = {
     "relay_err": "\u7ee7\u7535\u5668\u9519\u8bef",
     "relay_not_init": "\u7ee7\u7535\u5668\u672a\u521d\u59cb\u5316",
     "tip": "\u63d0\u793a",
+    "close_confirm": "\u786e\u8ba4\u5173\u95ed\u63a7\u5236\u9762\u677f\u5417\uff1f\n\u5173\u95ed\u540e\u5c06\u505c\u6b62\u91c7\u96c6\u5e76\u5173\u95ed\u5168\u90e8\u7ee7\u7535\u5668\u3002",
+    "alert_none": "\u6682\u65e0\u544a\u8b66",
+    "alert_count": "{} \u6761\u544a\u8b66",
     "part_fail": "\u90e8\u5206\u901a\u9053\u5173\u95ed\u5931\u8d25",
     "failed_list": "\u4ee5\u4e0b\u901a\u9053\u5173\u95ed\u5931\u8d25",
     "all_off_ok": "\u5168\u90e8\u7ee7\u7535\u5668\u5df2\u5173\u95ed",
@@ -544,6 +609,7 @@ PAGE_DATA = 4
 PAGE_CAMERA = 5
 PAGE_SETTING = 6
 PAGE_TREND = 7
+PAGE_ALERT = 8
 
 
 flow_frequency = 0
@@ -944,7 +1010,10 @@ class RemoteApiServer:
 
     def start(self):
         handler = self._make_handler()
-        self.httpd = ThreadingHTTPServer((self.host, self.port), handler)
+        class ReusableThreadingHTTPServer(ThreadingHTTPServer):
+            allow_reuse_address = True
+
+        self.httpd = ReusableThreadingHTTPServer((self.host, self.port), handler)
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
         self.thread.start()
 
@@ -1301,6 +1370,7 @@ class OpenAICompatibleProvider(BaseLLMProvider):
         self.model = model
         self.timeout_sec = timeout_sec
         self.max_tokens = max_tokens
+        self.last_error = ""
         self.system_prompt = (
             "你是鱼菜共生控制面板里的中文语音助手。"
             "回答要像现场语音一样简短、自然、明确，默认不超过80个汉字。"
@@ -1334,7 +1404,9 @@ class OpenAICompatibleProvider(BaseLLMProvider):
             return None
 
     def chat(self, text, image_path=None, enable_search=None):
+        self.last_error = ""
         if requests is None:
+            self.last_error = "requests 未安装"
             return None
         url = f"{self.base_url}/chat/completions"
         headers = {
@@ -1363,7 +1435,7 @@ class OpenAICompatibleProvider(BaseLLMProvider):
         if not self._bool_env("AQUA_LLM_ENABLE_THINKING", False):
             payload["enable_thinking"] = False
         if enable_search is None:
-            enable_search = self._bool_env("AQUA_LLM_ENABLE_SEARCH", True)
+            enable_search = self._bool_env("AQUA_LLM_ENABLE_SEARCH", False)
         if enable_search and image_content is None:
             payload["enable_search"] = True
             payload["search_options"] = {
@@ -1372,20 +1444,33 @@ class OpenAICompatibleProvider(BaseLLMProvider):
             }
         try:
             resp = requests.post(url, json=payload, headers=headers, timeout=(4, self.timeout_sec))
-            resp.raise_for_status()
+            if resp.status_code >= 400:
+                try:
+                    err = resp.json().get("error", {})
+                    message = err.get("message") or resp.text
+                    code = err.get("code") or err.get("type") or resp.status_code
+                    self.last_error = f"{resp.status_code} {code}: {message}"
+                except Exception:
+                    self.last_error = f"{resp.status_code}: {resp.text[:300]}"
+                return None
             data = resp.json()
             message = data["choices"][0]["message"]
             content = message.get("content", "")
             if isinstance(content, list):
                 content = "".join(part.get("text", "") if isinstance(part, dict) else str(part) for part in content)
-            return self._clean_answer(content)
+            answer = self._clean_answer(content)
+            if not answer:
+                self.last_error = f"模型返回空内容，原始 message={message}"
+            return answer
         except Exception as exc:
-            print(f"LLM调用失败：{type(exc).__name__}: {exc}")
+            self.last_error = f"{type(exc).__name__}: {exc}"
+            print(f"LLM调用失败：{self.last_error}")
             return None
 
 
 class VoiceCommandController(QObject):
     status = pyqtSignal(str)
+    partial_recognized = pyqtSignal(str)
     recognized = pyqtSignal(str)
     answered = pyqtSignal(str)
     parsed_command = pyqtSignal(dict)
@@ -1457,6 +1542,9 @@ class VoiceCommandController(QObject):
         if engine in {"aliyun", "dashscope"} and (Recognition is None or dashscope is None):
             issues.append("dashscope 未安装或不可用，阿里云语音识别无法使用")
             hints.append("运行：.venv/bin/python -m pip install -i https://pypi.tuna.tsinghua.edu.cn/simple dashscope")
+        if engine in {"aliyun", "dashscope"} and not self._dashscope_api_key():
+            issues.append("未配置可用于语音识别的 DASHSCOPE_API_KEY/AQUA_ASR_API_KEY")
+            hints.append("聊天模型 AQUA_LLM_API_KEY 只有在使用 DashScope 兼容地址时才会作为语音识别兜底")
         if engine == "google" and sr is None:
             issues.append("Google 识别需要 SpeechRecognition")
 
@@ -1555,11 +1643,20 @@ class VoiceCommandController(QObject):
         return wav_path
 
     def _dashscope_api_key(self):
-        return (
-            os.getenv("DASHSCOPE_API_KEY", "").strip()
-            or os.getenv("AQUA_LLM_API_KEY", "").strip().strip('"')
-            or os.getenv("QWEN_API_KEY", "").strip().strip('"')
-        )
+        def clean(value):
+            return (value or "").strip().strip("'\"")
+
+        explicit_key = clean(os.getenv("DASHSCOPE_API_KEY")) or clean(os.getenv("AQUA_ASR_API_KEY"))
+        if explicit_key:
+            return explicit_key
+        qwen_key = clean(os.getenv("QWEN_API_KEY"))
+        if qwen_key:
+            return qwen_key
+        base_url = clean(os.getenv("AQUA_LLM_BASE_URL")).lower()
+        llm_key = clean(os.getenv("AQUA_LLM_API_KEY"))
+        if llm_key and ("dashscope" in base_url or "bailian" in base_url):
+            return llm_key
+        return ""
 
     def _recognize_aliyun_wav(self, wav_path):
         if Recognition is None or dashscope is None:
@@ -1570,7 +1667,10 @@ class VoiceCommandController(QObject):
         dashscope.api_key = api_key
         model = os.getenv("AQUA_ASR_MODEL", "paraformer-realtime-v2").strip()
         try:
-            rec = Recognition(model=model, format="wav", sample_rate=16000)
+            class _NoopCallback(RecognitionCallback):
+                pass
+
+            rec = Recognition(model=model, callback=_NoopCallback(), format="wav", sample_rate=16000)
             result = rec.call(wav_path)
             sentence = getattr(result, "get_sentence", lambda: None)()
             if sentence and isinstance(sentence, dict):
@@ -1600,6 +1700,118 @@ class VoiceCommandController(QObject):
         except Exception as exc:
             print(f"阿里云语音识别失败：{type(exc).__name__}: {exc}")
         return None
+
+    @staticmethod
+    def _sentence_text(sentence):
+        if isinstance(sentence, dict):
+            return str(sentence.get("text", "") or "").strip()
+        if isinstance(sentence, list):
+            return "".join(str(item.get("text", "")) for item in sentence if isinstance(item, dict)).strip()
+        return ""
+
+    def _recognize_aliyun_realtime(self, timeout_sec):
+        if Recognition is None or dashscope is None:
+            return None
+        api_key = self._dashscope_api_key()
+        if not api_key:
+            return None
+        dashscope.api_key = api_key
+
+        model = os.getenv("AQUA_ASR_MODEL", "paraformer-realtime-v2").strip() or "paraformer-realtime-v2"
+        min_voice_rms = int(os.getenv("AQUA_MIC_MIN_RMS", "120"))
+        silence_ms = int(os.getenv("AQUA_VOICE_SILENCE_MS", "900"))
+        chunk_ms = int(os.getenv("AQUA_VOICE_CHUNK_MS", "100"))
+        sample_rate = 16000
+        sample_width = 2
+        chunk_bytes = int(sample_rate * sample_width * chunk_ms / 1000)
+        final_text = {"value": ""}
+        opened = threading.Event()
+        completed = threading.Event()
+        error_holder = {"error": None}
+
+        controller = self
+
+        class _RealtimeCallback(RecognitionCallback):
+            def on_open(self):
+                opened.set()
+
+            def on_event(self, result):
+                sentence = getattr(result, "get_sentence", lambda: None)()
+                text = controller._sentence_text(sentence)
+                if text:
+                    final_text["value"] = text
+                    controller.partial_recognized.emit(text)
+
+            def on_complete(self):
+                completed.set()
+
+            def on_error(self, result):
+                error_holder["error"] = str(result)
+                completed.set()
+
+        rec = Recognition(model=model, callback=_RealtimeCallback(), format="pcm", sample_rate=sample_rate)
+        proc = None
+        try:
+            rec.start()
+            opened.wait(timeout=5)
+            cmd = ["arecord", "-q"]
+            record_device = self._preferred_arecord_device()
+            if record_device:
+                cmd.extend(["-D", record_device])
+            cmd.extend(["-t", "raw", "-f", "S16_LE", "-r", str(sample_rate), "-c", "1"])
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+            started = False
+            last_voice_ts = time.time()
+            deadline = time.time() + max(3, timeout_sec)
+            while self.running and time.time() < deadline:
+                chunk = proc.stdout.read(chunk_bytes) if proc.stdout else b""
+                if not chunk:
+                    break
+                rms = float(_pcm_rms(chunk, sample_width))
+                self.level_changed.emit(min(1.0, rms / 3200.0))
+                if rms >= min_voice_rms:
+                    started = True
+                    last_voice_ts = time.time()
+                try:
+                    rec.send_audio_frame(chunk)
+                except Exception as exc:
+                    if "stopped" in str(exc).lower():
+                        break
+                    raise
+                if started and (time.time() - last_voice_ts) * 1000 >= silence_ms:
+                    break
+
+            try:
+                rec.stop()
+            except Exception as exc:
+                if "stopped" not in str(exc).lower():
+                    raise
+            completed.wait(timeout=3)
+            text = final_text["value"].strip()
+            if text:
+                return text
+            if error_holder["error"]:
+                print(f"阿里云实时语音识别失败：{error_holder['error']}")
+            return None
+        except Exception as exc:
+            print(f"阿里云实时语音识别失败：{type(exc).__name__}: {exc}")
+            try:
+                if getattr(rec, "_running", False):
+                    rec.stop()
+            except Exception:
+                pass
+            return None
+        finally:
+            if proc is not None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=1)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
 
     def _recognize_speech(self, recognizer, audio, wav_path=None):
         engine = os.getenv("AQUA_ASR_ENGINE", "aliyun").strip().lower()
@@ -1732,95 +1944,105 @@ class VoiceCommandController(QObject):
         self._speak(TXT["voice_wakeup"], prefer_wakeup_file=True)
         if not self.running:
             return
+        audio_wav_path = None
         try:
-            self.status.emit(TXT["voice_listening"])
-            recog = sr.Recognizer() if sr is not None else None
-            audio = None
-            mic_exc = None
-            audio_wav_path = None
-            min_voice_rms = int(os.getenv("AQUA_MIC_MIN_RMS", "120"))
-            if sr is not None:
-                try:
-                    mic_index = self._preferred_microphone_index()
-                    mic_kwargs = {"device_index": mic_index} if mic_index is not None else {}
-                    with sr.Microphone(**mic_kwargs) as source:
-                        recog.adjust_for_ambient_noise(source, duration=0.4)
-                        energy_gate = max(150.0, recog.energy_threshold * 0.65)
-                        max_chunks = int((timeout_sec * source.SAMPLE_RATE) / source.CHUNK)
-                        silence_limit = max(8, int((0.9 * source.SAMPLE_RATE) / source.CHUNK))
-                        chunks = []
-                        speaking = False
-                        silence_chunks = 0
-                        peak_rms = 0
+            text = None
+            realtime_enabled = os.getenv("AQUA_ASR_REALTIME", "1").strip().lower() not in {"0", "false", "no"}
+            if realtime_enabled and shutil.which("arecord") and Recognition is not None and dashscope is not None:
+                self.status.emit(f"{TXT['voice_listening']}（实时识别）")
+                text = self._recognize_aliyun_realtime(timeout_sec)
 
-                        for _ in range(max_chunks):
-                            if not self.running:
-                                break
-                            buf = source.stream.read(source.CHUNK)
-                            chunks.append(buf)
-                            rms = float(_pcm_rms(buf, source.SAMPLE_WIDTH))
-                            peak_rms = max(peak_rms, int(rms))
-                            level = min(1.0, rms / 3200.0)
-                            self.level_changed.emit(level)
-
-                            if rms >= energy_gate:
-                                speaking = True
-                                silence_chunks = 0
-                            elif speaking:
-                                silence_chunks += 1
-                                if silence_chunks >= silence_limit:
-                                    break
-
-                        if peak_rms >= min_voice_rms:
-                            audio = sr.AudioData(b"".join(chunks), source.SAMPLE_RATE, source.SAMPLE_WIDTH)
-                        else:
-                            mic_exc = RuntimeError(f"PyAudio录音音量过低，峰值RMS={peak_rms}")
-                except Exception as exc:
-                    mic_exc = exc
-
-            # Fallback when PyAudio/mic stream is unavailable:
-            # record with arecord and recognize directly from wav.
-            if audio is None and shutil.which("arecord"):
-                self.status.emit(f"{TXT['voice_listening']}（arecord 兜底）")
-                fd, wav_path = tempfile.mkstemp(prefix="aqua_voice_", suffix=".wav")
-                os.close(fd)
-                try:
-                    cmd = [
-                        "arecord",
-                        "-q",
-                    ]
-                    record_device = self._preferred_arecord_device()
-                    if record_device:
-                        cmd.extend(["-D", record_device])
-                    cmd.extend([
-                        "-d",
-                        str(max(3, min(10, int(timeout_sec)))),
-                        "-f",
-                        "S16_LE",
-                        "-r",
-                        "16000",
-                        "-c",
-                        "1",
-                        wav_path,
-                    ])
-                    subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout_sec + 2)
-                    audio_wav_path = wav_path
-                    self.level_changed.emit(0.45)
-                    if sr is not None and recog is not None:
-                        with sr.AudioFile(wav_path) as source:
-                            audio = recog.record(source)
-                except Exception:
+            if text is None:
+                self.status.emit(TXT["voice_listening"])
+                recog = sr.Recognizer() if sr is not None else None
+                audio = None
+                mic_exc = None
+                min_voice_rms = int(os.getenv("AQUA_MIC_MIN_RMS", "120"))
+                if sr is not None:
                     try:
-                        os.remove(wav_path)
-                    except Exception:
-                        pass
-                    raise
+                        mic_index = self._preferred_microphone_index()
+                        mic_kwargs = {"device_index": mic_index} if mic_index is not None else {}
+                        with sr.Microphone(**mic_kwargs) as source:
+                            recog.adjust_for_ambient_noise(source, duration=0.4)
+                            energy_gate = max(150.0, recog.energy_threshold * 0.65)
+                            max_chunks = int((timeout_sec * source.SAMPLE_RATE) / source.CHUNK)
+                            silence_limit = max(8, int((0.9 * source.SAMPLE_RATE) / source.CHUNK))
+                            chunks = []
+                            speaking = False
+                            silence_chunks = 0
+                            peak_rms = 0
 
-            if audio is None and audio_wav_path is None:
-                if mic_exc is not None:
-                    raise RuntimeError(f"麦克风不可用：{mic_exc}")
-                raise RuntimeError("未能获取语音输入")
-            text = self._recognize_speech(recog, audio, audio_wav_path)
+                            for _ in range(max_chunks):
+                                if not self.running:
+                                    break
+                                buf = source.stream.read(source.CHUNK)
+                                chunks.append(buf)
+                                rms = float(_pcm_rms(buf, source.SAMPLE_WIDTH))
+                                peak_rms = max(peak_rms, int(rms))
+                                level = min(1.0, rms / 3200.0)
+                                self.level_changed.emit(level)
+
+                                if rms >= energy_gate:
+                                    speaking = True
+                                    silence_chunks = 0
+                                elif speaking:
+                                    silence_chunks += 1
+                                    if silence_chunks >= silence_limit:
+                                        break
+
+                            if peak_rms >= min_voice_rms:
+                                audio = sr.AudioData(b"".join(chunks), source.SAMPLE_RATE, source.SAMPLE_WIDTH)
+                            else:
+                                mic_exc = RuntimeError(f"PyAudio录音音量过低，峰值RMS={peak_rms}")
+                    except Exception as exc:
+                        mic_exc = exc
+
+                # Fallback when PyAudio/mic stream is unavailable:
+                # record with arecord and recognize directly from wav.
+                if audio is None and shutil.which("arecord"):
+                    self.status.emit(f"{TXT['voice_listening']}（arecord 兜底）")
+                    fd, wav_path = tempfile.mkstemp(prefix="aqua_voice_", suffix=".wav")
+                    os.close(fd)
+                    try:
+                        cmd = [
+                            "arecord",
+                            "-q",
+                        ]
+                        record_device = self._preferred_arecord_device()
+                        if record_device:
+                            cmd.extend(["-D", record_device])
+                        cmd.extend([
+                            "-d",
+                            str(max(3, min(10, int(timeout_sec)))),
+                            "-f",
+                            "S16_LE",
+                            "-r",
+                            "16000",
+                            "-c",
+                            "1",
+                            wav_path,
+                        ])
+                        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout_sec + 2)
+                        audio_wav_path = wav_path
+                        self.level_changed.emit(0.45)
+                        if sr is not None and recog is not None:
+                            with sr.AudioFile(wav_path) as source:
+                                audio = recog.record(source)
+                    except Exception:
+                        try:
+                            os.remove(wav_path)
+                        except Exception:
+                            pass
+                        raise
+
+                if audio is None and audio_wav_path is None:
+                    if mic_exc is not None:
+                        raise RuntimeError(f"麦克风不可用：{mic_exc}")
+                    raise RuntimeError("未能获取语音输入")
+                text = self._recognize_speech(recog, audio, audio_wav_path)
+
+            if not text:
+                raise RuntimeError("没有识别到有效语音")
             self.level_changed.emit(0.0)
             self.recognized.emit(text)
             cmd = self._parse_command(text)
@@ -1836,7 +2058,8 @@ class VoiceCommandController(QObject):
                             image_path = self.image_provider()
                         except Exception:
                             image_path = None
-                    llm_resp = self.llm_provider.chat(text, image_path=image_path, enable_search=(image_path is None))
+                    voice_search = os.getenv("AQUA_VOICE_LLM_ENABLE_SEARCH", "0").strip().lower() in {"1", "true", "yes", "on"}
+                    llm_resp = self.llm_provider.chat(text, image_path=image_path, enable_search=(image_path is None and voice_search))
                     if image_path:
                         try:
                             os.remove(image_path)
@@ -1952,6 +2175,8 @@ class AquaponicsQtWindow(QMainWindow):
     ai_answer_error = pyqtSignal(str)
     remote_relay_requested = pyqtSignal(int, bool)
     remote_all_off_requested = pyqtSignal()
+    wifi_configured = pyqtSignal(bool, str)
+    wifi_scan_ready = pyqtSignal(list, str)
 
     def __init__(self, fullscreen=False):
         super().__init__()
@@ -1974,6 +2199,14 @@ class AquaponicsQtWindow(QMainWindow):
         self.camera_frame_size = CAMERA_WIDTH * CAMERA_HEIGHT * 3
 
         self.warned_alert_keys = set()
+        self.alert_events = []
+        self.virtual_keyboard_process = None
+        self.ai_input_language = "zh"
+        self.ai_pinyin_buffer = ""
+        self.ai_pinyin_suffix = ""
+        self.ai_candidate_page = 0
+        self.ai_candidate_cache = []
+        self.wifi_scan_password = ""
         self.latest_data = {}
         self.remote_api = None
 
@@ -1993,7 +2226,10 @@ class AquaponicsQtWindow(QMainWindow):
         self.last_voice_text = ""
         self.ui_config_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), UI_CONFIG_NAME)
         self.ui_config = self._load_ui_config()
+        self.user_lexicon_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "user_lexicon.json")
+        self.user_lexicon = self._load_user_lexicon()
         self.home_title_text = self.ui_config.get("home_title", TXT["header_title"]).strip() or TXT["header_title"]
+        self._close_confirmed = False
 
         db_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "aquaponics_data.db")
         self.store = DataStore(db_path)
@@ -2001,16 +2237,20 @@ class AquaponicsQtWindow(QMainWindow):
         self.llm_provider = self._build_llm_provider()
         self.voice_controller = VoiceCommandController(self.llm_provider, image_provider=self.capture_camera_snapshot_for_ai)
         self.voice_controller.status.connect(self.on_voice_status)
+        self.voice_controller.partial_recognized.connect(self.on_voice_partial_recognized)
         self.voice_controller.recognized.connect(self.on_voice_recognized)
         self.voice_controller.answered.connect(self.on_voice_answered)
         self.voice_controller.parsed_command.connect(self.on_voice_command)
         self.voice_controller.level_changed.connect(self.on_voice_level_changed)
         self.ai_answer_ready.connect(self.on_ai_answer_ready)
         self.ai_answer_error.connect(self.on_ai_answer_error)
+        self.wifi_configured.connect(self.on_wifi_configured)
+        self.wifi_scan_ready.connect(self.render_wifi_networks)
         self.remote_relay_requested.connect(lambda ch, state: self.set_relay(ch, state, source="remote", show_errors=False))
         self.remote_all_off_requested.connect(lambda: self.all_relays_off(source="remote", show_errors=False))
 
         self._build_ui()
+        QApplication.instance().installEventFilter(self)
         self._apply_style()
         self._init_devices()
         self.status_timer = QTimer(self)
@@ -2044,7 +2284,66 @@ class AquaponicsQtWindow(QMainWindow):
         root_layout.addWidget(self.content_wrap, 1)
 
         self._build_sidebar()
+        self._build_global_header()
         self._build_pages()
+
+    def _build_global_header(self):
+        self.global_header = QFrame()
+        self.global_header.setObjectName("globalHeader")
+        header_layout = QHBoxLayout(self.global_header)
+        header_layout.setContentsMargins(18, 12, 18, 8)
+        header_layout.setSpacing(12)
+
+        self.global_title_label = QLabel(self.home_title_text)
+        self.global_title_label.setObjectName("globalTitle")
+        self.home_title_label = self.global_title_label
+        header_layout.addWidget(self.global_title_label)
+        header_layout.addStretch(1)
+
+        self.global_wifi_btn = QPushButton("WiFi")
+        self.global_wifi_btn.setObjectName("globalWifiBtn")
+        self.global_wifi_btn.setIcon(self._make_wifi_icon())
+        self.global_wifi_btn.setIconSize(QSize(22, 22))
+        self.global_wifi_btn.setMinimumHeight(38)
+        self.global_wifi_btn.clicked.connect(self.open_wifi_config_dialog)
+        header_layout.addWidget(self.global_wifi_btn, 0, Qt.AlignVCenter)
+
+        self.global_alert_btn = QPushButton(TXT["alert_none"])
+        self.global_alert_btn.setObjectName("globalAlertBtn")
+        self.global_alert_btn.setProperty("state", "ok")
+        self.global_alert_btn.setMinimumHeight(38)
+        self.global_alert_btn.clicked.connect(lambda: self.goto_page(PAGE_ALERT))
+        header_layout.addWidget(self.global_alert_btn, 0, Qt.AlignVCenter)
+
+        self.min_btn = QPushButton("—")
+        self.min_btn.setObjectName("minBtn")
+        self.min_btn.setFixedSize(46, 38)
+        self.min_btn.clicked.connect(self.showMinimized)
+        header_layout.addWidget(self.min_btn, 0, Qt.AlignVCenter)
+
+        self.exit_btn = QPushButton("✕")
+        self.exit_btn.setObjectName("exitBtn")
+        self.exit_btn.setFixedSize(46, 38)
+        self.exit_btn.clicked.connect(self.request_close)
+        header_layout.addWidget(self.exit_btn, 0, Qt.AlignVCenter)
+
+        self.content_layout.addWidget(self.global_header, 0)
+
+    def _make_wifi_icon(self):
+        pix = QPixmap(24, 24)
+        pix.fill(Qt.transparent)
+        painter = QPainter(pix)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        pen = QPen(QColor("#0f5f6b"), 2)
+        painter.setPen(pen)
+        painter.setBrush(Qt.NoBrush)
+        painter.drawArc(3, 5, 18, 14, 35 * 16, 110 * 16)
+        painter.drawArc(6, 9, 12, 9, 35 * 16, 110 * 16)
+        painter.drawArc(9, 13, 6, 5, 35 * 16, 110 * 16)
+        painter.setBrush(QColor("#0f5f6b"))
+        painter.drawEllipse(10, 18, 4, 4)
+        painter.end()
+        return QIcon(pix)
 
     def _build_sidebar(self):
         top = QHBoxLayout()
@@ -2066,44 +2365,81 @@ class AquaponicsQtWindow(QMainWindow):
         self.sidebar_layout.addWidget(self.nav_sub_wrap)
 
         self.nav_items = [
-            ("\u2302", TXT["menu_home"], PAGE_HOME),
-            ("\u2699", TXT["menu_device"], PAGE_DEVICE),
-            ("\u25c9", TXT["menu_ai"], PAGE_AI),
-            ("\u2630", TXT["menu_log"], PAGE_LOG),
-            ("data_icon", TXT["menu_data"], PAGE_DATA),
-            ("\u25a1", TXT["menu_camera"], PAGE_CAMERA),
-            ("\u2692", TXT["menu_setting"], PAGE_SETTING),
+            ("home", TXT["menu_home"], PAGE_HOME),
+            ("control", TXT["menu_device"], PAGE_DEVICE),
+            ("ai", TXT["menu_ai"], PAGE_AI),
+            ("log", TXT["menu_log"], PAGE_LOG),
+            ("data", TXT["menu_data"], PAGE_DATA),
+            ("camera", TXT["menu_camera"], PAGE_CAMERA),
+            ("setting", TXT["menu_setting"], PAGE_SETTING),
         ]
 
         self.nav_buttons = {}
         for icon, label, page in self.nav_items:
             btn = QPushButton(label)
             btn.setObjectName("navSubBtn")
-            btn.setMinimumHeight(36)
-            if page == PAGE_DATA:
-                btn.setIcon(self._make_data_nav_icon())
-                btn.setIconSize(QSize(20, 20))
+            btn.setMinimumHeight(42)
+            btn.setIcon(self._make_nav_icon(icon))
+            btn.setIconSize(QSize(22, 22))
             btn.clicked.connect(lambda _, p=page: self.goto_page(p))
             self.nav_sub_layout.addWidget(btn)
             self.nav_buttons[page] = btn
 
         self.sidebar_layout.addStretch(1)
 
-    def _make_data_nav_icon(self):
+    def _make_nav_icon(self, kind):
         pix = QPixmap(24, 24)
         pix.fill(Qt.transparent)
         painter = QPainter(pix)
         painter.setRenderHint(QPainter.Antialiasing, True)
         pen = QPen(QColor("#f7fbff"), 2)
         painter.setPen(pen)
-        painter.drawLine(4, 19, 21, 19)
-        painter.drawLine(4, 19, 4, 5)
-        painter.drawLine(6, 16, 10, 12)
-        painter.drawLine(10, 12, 14, 14)
-        painter.drawLine(14, 14, 20, 7)
-        painter.setBrush(QColor("#f7fbff"))
-        for x, y in [(6, 16), (10, 12), (14, 14), (20, 7)]:
-            painter.drawEllipse(x - 2, y - 2, 4, 4)
+        painter.setBrush(Qt.NoBrush)
+        if kind == "home":
+            painter.drawLine(4, 12, 12, 5)
+            painter.drawLine(12, 5, 20, 12)
+            painter.drawRect(7, 12, 10, 8)
+            painter.drawLine(11, 20, 11, 16)
+        elif kind == "control":
+            painter.drawEllipse(5, 5, 14, 14)
+            painter.drawLine(12, 3, 12, 8)
+            painter.drawLine(12, 16, 12, 21)
+            painter.drawLine(3, 12, 8, 12)
+            painter.drawLine(16, 12, 21, 12)
+        elif kind == "ai":
+            painter.drawRoundedRect(5, 5, 14, 12, 4, 4)
+            painter.drawLine(9, 17, 7, 21)
+            painter.drawEllipse(8, 10, 1, 1)
+            painter.drawEllipse(15, 10, 1, 1)
+        elif kind == "alert":
+            painter.drawLine(12, 4, 21, 20)
+            painter.drawLine(21, 20, 3, 20)
+            painter.drawLine(3, 20, 12, 4)
+            painter.drawLine(12, 9, 12, 14)
+            painter.drawPoint(12, 17)
+        elif kind == "log":
+            painter.drawRoundedRect(6, 4, 12, 16, 2, 2)
+            painter.drawLine(9, 9, 15, 9)
+            painter.drawLine(9, 13, 15, 13)
+            painter.drawLine(9, 17, 13, 17)
+        elif kind == "data":
+            painter.drawLine(4, 19, 21, 19)
+            painter.drawLine(4, 19, 4, 5)
+            painter.drawLine(6, 16, 10, 12)
+            painter.drawLine(10, 12, 14, 14)
+            painter.drawLine(14, 14, 20, 7)
+            painter.setBrush(QColor("#f7fbff"))
+            for x, y in [(6, 16), (10, 12), (14, 14), (20, 7)]:
+                painter.drawEllipse(x - 2, y - 2, 4, 4)
+        elif kind == "camera":
+            painter.drawRoundedRect(4, 7, 16, 11, 2, 2)
+            painter.drawRect(7, 5, 5, 2)
+            painter.drawEllipse(10, 9, 6, 6)
+        else:
+            painter.drawEllipse(5, 5, 14, 14)
+            painter.drawEllipse(10, 10, 4, 4)
+            for x1, y1, x2, y2 in [(12, 2, 12, 5), (12, 19, 12, 22), (2, 12, 5, 12), (19, 12, 22, 12)]:
+                painter.drawLine(x1, y1, x2, y2)
         painter.end()
         return QIcon(pix)
 
@@ -2119,6 +2455,7 @@ class AquaponicsQtWindow(QMainWindow):
         self.camera_page = QWidget()
         self.setting_page = QWidget()
         self.trend_page = QWidget()
+        self.alert_page = QWidget()
 
         self.stack.addWidget(self.home_page)
         self.stack.addWidget(self.device_page)
@@ -2128,6 +2465,7 @@ class AquaponicsQtWindow(QMainWindow):
         self.stack.addWidget(self.camera_page)
         self.stack.addWidget(self.setting_page)
         self.stack.addWidget(self.trend_page)
+        self.stack.addWidget(self.alert_page)
 
         self._build_home_page()
         self._build_device_page()
@@ -2137,6 +2475,7 @@ class AquaponicsQtWindow(QMainWindow):
         self._build_camera_page()
         self._build_setting_page()
         self._build_trend_page()
+        self._build_alert_page()
 
     def _page_header(self, parent_layout, title_text):
         row = QHBoxLayout()
@@ -2146,26 +2485,31 @@ class AquaponicsQtWindow(QMainWindow):
         row.addStretch(1)
         parent_layout.addLayout(row)
 
+    def _enable_touch_scroll(self, scroll):
+        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setAttribute(Qt.WA_AcceptTouchEvents, True)
+        scroll.viewport().setAttribute(Qt.WA_AcceptTouchEvents, True)
+        QScroller.grabGesture(scroll.viewport(), QScroller.TouchGesture)
+        QScroller.grabGesture(scroll.viewport(), QScroller.LeftMouseButtonGesture)
+        props = QScroller.scroller(scroll.viewport()).scrollerProperties()
+        props.setScrollMetric(QScrollerProperties.DragStartDistance, 0.006)
+        props.setScrollMetric(QScrollerProperties.MaximumVelocity, 0.45)
+        QScroller.scroller(scroll.viewport()).setScrollerProperties(props)
+
+    def _make_status_scroll_page(self, widget):
+        scroll = QScrollArea()
+        scroll.setObjectName("statusScroll")
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setWidget(widget)
+        self._enable_touch_scroll(scroll)
+        return scroll
+
     def _build_home_page(self):
         outer = QVBoxLayout(self.home_page)
-        outer.setContentsMargins(16, 14, 16, 14)
+        outer.setContentsMargins(16, 8, 16, 14)
         outer.setSpacing(12)
-        top_row = QHBoxLayout()
-        self.home_title_label = QLabel(self.home_title_text)
-        self.home_title_label.setObjectName("pageTitle")
-        self.min_btn = QPushButton("—")
-        self.min_btn.setObjectName("minBtn")
-        self.min_btn.setFixedSize(46, 38)
-        self.min_btn.clicked.connect(self.showMinimized)
-        self.exit_btn = QPushButton("✕")
-        self.exit_btn.setObjectName("exitBtn")
-        self.exit_btn.setFixedSize(46, 38)
-        self.exit_btn.clicked.connect(self.close)
-        top_row.addWidget(self.home_title_label)
-        top_row.addStretch(1)
-        top_row.addWidget(self.min_btn, 0, Qt.AlignRight)
-        top_row.addWidget(self.exit_btn, 0, Qt.AlignRight)
-        outer.addLayout(top_row)
 
         top = QGridLayout()
         top.setHorizontalSpacing(12)
@@ -2184,70 +2528,192 @@ class AquaponicsQtWindow(QMainWindow):
         top.addWidget(self.total_flow_card, 0, 3)
 
         lower = QHBoxLayout()
-        lower.setSpacing(12)
+        lower.setSpacing(14)
         outer.addLayout(lower, 1)
 
-        sys_group = QGroupBox(TXT["sys_title"])
-        sys_layout = QGridLayout(sys_group)
-        sys_layout.setHorizontalSpacing(12)
-        sys_layout.setVerticalSpacing(8)
+        overview_group = QGroupBox(TXT["status_overview"])
+        overview_layout = QVBoxLayout(overview_group)
+        overview_layout.setContentsMargins(12, 16, 12, 12)
+        overview_layout.setSpacing(8)
+        pager = QHBoxLayout()
+        pager.setSpacing(8)
+        self.status_prev_btn = QPushButton("<")
+        self.status_next_btn = QPushButton(">")
+        self.status_prev_btn.setObjectName("pagerBtn")
+        self.status_next_btn.setObjectName("pagerBtn")
+        self.status_prev_btn.setFixedSize(34, 30)
+        self.status_next_btn.setFixedSize(34, 30)
+        self.status_page_label = QLabel(TXT["system_status_page"])
+        self.status_page_label.setObjectName("statusPageLabel")
+        self.status_page_label.setAlignment(Qt.AlignCenter)
+        self.status_prev_btn.clicked.connect(lambda: self.flip_status_page(-1))
+        self.status_next_btn.clicked.connect(lambda: self.flip_status_page(1))
+        pager.addWidget(self.status_prev_btn)
+        pager.addWidget(self.status_page_label, 1)
+        pager.addWidget(self.status_next_btn)
+        overview_layout.addLayout(pager)
+
+        self.status_stack = QStackedWidget()
+        self.status_stack.setObjectName("statusStack")
+        sys_page = QWidget()
+        sys_layout = QGridLayout(sys_page)
+        sys_layout.setContentsMargins(4, 6, 4, 4)
+        sys_layout.setHorizontalSpacing(10)
+        sys_layout.setVerticalSpacing(7)
         self.net_status_val = QLabel(TXT["unknown"])
         self.signal_strength_val = QLabel("--")
         self.cpu_usage_val = QLabel("--")
         self.mem_used_val = QLabel("--")
         self.mem_free_val = QLabel("--")
         self.camera_status_val = QLabel(TXT["unknown"])
-        sys_layout.addWidget(QLabel(TXT["net_status"]), 0, 0)
-        sys_layout.addWidget(self.net_status_val, 0, 1)
-        sys_layout.addWidget(QLabel(TXT["signal_strength"]), 1, 0)
-        sys_layout.addWidget(self.signal_strength_val, 1, 1)
-        sys_layout.addWidget(QLabel(TXT["cpu_usage"]), 2, 0)
-        sys_layout.addWidget(self.cpu_usage_val, 2, 1)
-        sys_layout.addWidget(QLabel(TXT["mem_used"]), 3, 0)
-        sys_layout.addWidget(self.mem_used_val, 3, 1)
-        sys_layout.addWidget(QLabel(TXT["tf_storage"]), 4, 0)
-        sys_layout.addWidget(self.mem_free_val, 4, 1)
-        sys_layout.addWidget(QLabel(TXT["camera_status"]), 5, 0)
-        sys_layout.addWidget(self.camera_status_val, 5, 1)
-        lower.addWidget(sys_group, 3)
+        for row, (title, value) in enumerate([
+            (TXT["net_status"], self.net_status_val),
+            (TXT["signal_strength"], self.signal_strength_val),
+            (TXT["cpu_usage"], self.cpu_usage_val),
+            (TXT["mem_used"], self.mem_used_val),
+            (TXT["tf_storage"], self.mem_free_val),
+            (TXT["camera_status"], self.camera_status_val),
+        ]):
+            title_label = QLabel(title)
+            title_label.setObjectName("statusTitle")
+            value.setObjectName("statusValue")
+            value.setWordWrap(True)
+            sys_layout.addWidget(title_label, row, 0)
+            sys_layout.addWidget(value, row, 1)
+        self.status_stack.addWidget(self._make_status_scroll_page(sys_page))
 
-        status_group = QGroupBox(TXT["device_status"])
-        status_layout = QGridLayout(status_group)
-        status_layout.setHorizontalSpacing(12)
-        status_layout.setVerticalSpacing(8)
+        device_page = QWidget()
+        status_layout = QGridLayout(device_page)
+        status_layout.setContentsMargins(4, 6, 4, 4)
+        status_layout.setHorizontalSpacing(14)
+        status_layout.setVerticalSpacing(12)
         for i in range(1, 9):
             ch = QLabel(f"CH{i}")
+            ch.setObjectName("relayChannel")
             st = QLabel(TXT["off"])
             st.setObjectName("relayStatusOff")
             self.relay_status_summary[i] = st
             r = (i - 1) // 2
             c = (i - 1) % 2
             row = QHBoxLayout()
+            row.setContentsMargins(0, 0, 0, 0)
+            row.setSpacing(8)
             row.addWidget(ch)
             row.addWidget(st)
+            row.addStretch(1)
             holder = QWidget()
             holder.setLayout(row)
             status_layout.addWidget(holder, r, c)
-        lower.addWidget(status_group, 2)
+        self.status_stack.addWidget(self._make_status_scroll_page(device_page))
+
+        safety_page = QWidget()
+        safety_page_layout = QVBoxLayout(safety_page)
+        safety_page_layout.setContentsMargins(4, 6, 4, 4)
+        safety_page_layout.setSpacing(8)
+        safety_title = QLabel(TXT["safety_interlock"])
+        safety_title.setObjectName("safetyTitle")
+        self.safety_low_level = QLabel()
+        self.safety_flow_stop = QLabel()
+        self.safety_remote_confirm = QLabel()
+        for label in [self.safety_low_level, self.safety_flow_stop, self.safety_remote_confirm]:
+            label.setObjectName("safetyPill")
+            label.setWordWrap(True)
+        safety_page_layout.addWidget(safety_title)
+        safety_page_layout.addWidget(self.safety_low_level)
+        safety_page_layout.addWidget(self.safety_flow_stop)
+        safety_page_layout.addWidget(self.safety_remote_confirm)
+        safety_page_layout.addStretch(1)
+        self.status_stack.addWidget(self._make_status_scroll_page(safety_page))
+        overview_layout.addWidget(self.status_stack, 1)
+        lower.addWidget(overview_group, 3)
+
+        quick_group = QGroupBox(TXT["quick_actions"])
+        quick_layout = QVBoxLayout(quick_group)
+        quick_layout.setContentsMargins(14, 18, 14, 12)
+        quick_layout.setSpacing(10)
+        quick_buttons = QGridLayout()
+        quick_buttons.setHorizontalSpacing(16)
+        quick_buttons.setVerticalSpacing(10)
+        self.btn_one_key_pump = QPushButton(TXT["one_key_pump"])
+        self.btn_one_key_aerator = QPushButton(TXT["one_key_aerator"])
+        self.btn_quick_all_off = QPushButton(TXT["all_off"])
+        self.btn_emergency_stop = QPushButton(TXT["emergency_stop"])
+        self.btn_init_all = QPushButton(TXT["init_all_devices"])
+        self.btn_emergency_stop.setObjectName("dangerBtn")
+        self.btn_quick_all_off.setObjectName("warningBtn")
+        for btn in [
+            self.btn_one_key_pump,
+            self.btn_one_key_aerator,
+            self.btn_quick_all_off,
+            self.btn_emergency_stop,
+            self.btn_init_all,
+        ]:
+            btn.setMinimumHeight(42)
+            btn.setMinimumWidth(116)
+        self.btn_one_key_pump.clicked.connect(self.one_key_pump)
+        self.btn_one_key_aerator.clicked.connect(self.one_key_aerator)
+        self.btn_quick_all_off.clicked.connect(self.all_relays_off)
+        self.btn_emergency_stop.clicked.connect(self.emergency_stop)
+        self.btn_init_all.clicked.connect(self.initialize_all_devices)
+        quick_buttons.addWidget(self.btn_one_key_pump, 0, 0)
+        quick_buttons.addWidget(self.btn_one_key_aerator, 0, 1)
+        quick_buttons.addWidget(self.btn_quick_all_off, 1, 0)
+        quick_buttons.addWidget(self.btn_emergency_stop, 1, 1)
+        quick_buttons.addWidget(self.btn_init_all, 2, 0, 1, 2)
+        quick_layout.addLayout(quick_buttons)
+        quick_layout.addStretch(1)
+        lower.addWidget(quick_group, 2)
+
+        home_alert_group = QGroupBox(TXT["alert_center"])
+        home_alert_layout = QVBoxLayout(home_alert_group)
+        home_alert_layout.setContentsMargins(12, 16, 12, 12)
+        home_alert_layout.setSpacing(8)
+        hint = QLabel(TXT["home_alert_hint"])
+        hint.setObjectName("homeAlertHint")
+        self.home_alert_view = QPlainTextEdit()
+        self.home_alert_view.setReadOnly(True)
+        self.home_alert_view.setObjectName("homeAlertView")
+        self.home_alert_view.setPlainText(TXT["alert_empty"])
+        home_alert_layout.addWidget(hint)
+        home_alert_layout.addWidget(self.home_alert_view, 1)
+        lower.addWidget(home_alert_group, 2)
+        self.update_status_page_label()
+        self.refresh_alert_center()
 
         footer = QHBoxLayout()
-        footer.setSpacing(10)
+        footer.setSpacing(24)
         outer.addLayout(footer)
         self.btn_start = QPushButton(TXT["start"])
         self.btn_stop = QPushButton(TXT["stop"])
-        self.btn_all_off = QPushButton(TXT["all_off"])
         self.btn_start.setToolTip("启动传感器实时采集")
         self.btn_stop.setToolTip("停止传感器实时采集，不影响继电器状态")
-        self.btn_all_off.setToolTip("立即关闭全部继电器通道")
-        for btn in [self.btn_start, self.btn_stop, self.btn_all_off]:
+        for btn in [self.btn_start, self.btn_stop]:
             btn.setMinimumHeight(56)
+            btn.setMinimumWidth(132)
             footer.addWidget(btn)
         self.btn_start.clicked.connect(self.start_monitor)
         self.btn_stop.clicked.connect(self.stop_monitor)
-        self.btn_all_off.clicked.connect(self.all_relays_off)
         self.footer_info = QLabel(TXT["last_update"] + "--")
         self.footer_info.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         footer.addWidget(self.footer_info, 1)
+
+    def flip_status_page(self, direction):
+        if not hasattr(self, "status_stack"):
+            return
+        count = self.status_stack.count()
+        if count <= 0:
+            return
+        next_index = (self.status_stack.currentIndex() + direction) % count
+        self.status_stack.setCurrentIndex(next_index)
+        self.update_status_page_label()
+
+    def update_status_page_label(self):
+        if not hasattr(self, "status_page_label") or not hasattr(self, "status_stack"):
+            return
+        titles = [TXT["system_status_page"], TXT["device_status_page"], TXT["safety_interlock"]]
+        index = self.status_stack.currentIndex()
+        title = titles[index] if 0 <= index < len(titles) else TXT["status_overview"]
+        self.status_page_label.setText(f"{title}  {index + 1}/{self.status_stack.count()}")
 
     def _build_device_page(self):
         outer = QVBoxLayout(self.device_page)
@@ -2287,6 +2753,7 @@ class AquaponicsQtWindow(QMainWindow):
         self.ai_scroll.setObjectName("aiScroll")
         self.ai_scroll.setWidgetResizable(True)
         self.ai_scroll.setFrameShape(QFrame.NoFrame)
+        self._enable_touch_scroll(self.ai_scroll)
         self.ai_messages_widget = QWidget()
         self.ai_messages_widget.setObjectName("aiMessages")
         self.ai_messages_layout = QVBoxLayout(self.ai_messages_widget)
@@ -2303,10 +2770,16 @@ class AquaponicsQtWindow(QMainWindow):
         self.ai_camera_btn.setCheckable(True)
         self.ai_search_btn = QPushButton(TXT["ai_with_search"])
         self.ai_search_btn.setCheckable(True)
-        self.ai_search_btn.setChecked(os.getenv("AQUA_LLM_ENABLE_SEARCH", "1").strip().lower() not in {"0", "false", "no", "off"})
+        self.ai_search_btn.setChecked(os.getenv("AQUA_LLM_ENABLE_SEARCH", "0").strip().lower() in {"1", "true", "yes", "on"})
+        self.ai_keyboard_btn = QPushButton(TXT["ai_keyboard"])
+        self.ai_lang_btn = QPushButton(TXT["ai_lang_zh"])
+        self.ai_keyboard_btn.clicked.connect(self.show_virtual_keyboard)
+        self.ai_lang_btn.clicked.connect(self.toggle_ai_input_language)
         control_row.addStretch(1)
         control_row.addWidget(self.ai_camera_btn)
         control_row.addWidget(self.ai_search_btn)
+        control_row.addWidget(self.ai_keyboard_btn)
+        control_row.addWidget(self.ai_lang_btn)
         outer.addLayout(control_row)
 
         input_row = QHBoxLayout()
@@ -2314,7 +2787,11 @@ class AquaponicsQtWindow(QMainWindow):
         self.ai_question_edit = QLineEdit()
         self.ai_question_edit.setObjectName("aiQuestionEdit")
         self.ai_question_edit.setPlaceholderText(TXT["ai_input_placeholder"])
+        self.ai_question_edit.setAttribute(Qt.WA_InputMethodEnabled, False)
+        self.ai_question_edit.setInputMethodHints(Qt.ImhLatinOnly | Qt.ImhNoPredictiveText | Qt.ImhNoAutoUppercase)
         self.ai_question_edit.returnPressed.connect(self.ask_ai_text)
+        self.ai_question_edit.textEdited.connect(self.on_ai_question_text_edited)
+        self.ai_question_edit.installEventFilter(self)
         self.ai_send_btn = QPushButton(TXT["ai_send"])
         self.ai_send_btn.setObjectName("aiSendBtn")
         self.ai_send_btn.setMinimumHeight(46)
@@ -2322,6 +2799,71 @@ class AquaponicsQtWindow(QMainWindow):
         input_row.addWidget(self.ai_question_edit, 1)
         input_row.addWidget(self.ai_send_btn)
         outer.addLayout(input_row)
+        self._build_ai_keyboard_panel(outer)
+
+    def _build_ai_keyboard_panel(self, parent_layout):
+        self.ai_keyboard_panel = QFrame()
+        self.ai_keyboard_panel.setObjectName("aiKeyboardPanel")
+        keyboard_layout = QVBoxLayout(self.ai_keyboard_panel)
+        keyboard_layout.setContentsMargins(10, 10, 10, 10)
+        keyboard_layout.setSpacing(6)
+
+        self.ai_candidate_bar = QFrame()
+        self.ai_candidate_bar.setObjectName("aiCandidateBar")
+        self.ai_candidate_layout = QHBoxLayout(self.ai_candidate_bar)
+        self.ai_candidate_layout.setContentsMargins(8, 4, 8, 4)
+        self.ai_candidate_layout.setSpacing(8)
+        self.ai_candidate_bar.hide()
+        keyboard_layout.addWidget(self.ai_candidate_bar)
+
+        for keys in ["1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm"]:
+            row = QHBoxLayout()
+            row.setSpacing(6)
+            row.addStretch(1)
+            for key in keys:
+                row.addWidget(self._make_ai_key_button(key))
+            row.addStretch(1)
+            keyboard_layout.addLayout(row)
+
+        bottom = QHBoxLayout()
+        bottom.setSpacing(8)
+        for label, action, stretch in [
+            (TXT["ai_lang_zh"], "lang", 0),
+            ("空格", "space", 1),
+            ("退格", "backspace", 0),
+            ("清空", "clear", 0),
+            (TXT["ai_send"], "send", 0),
+            ("收起", "hide", 0),
+        ]:
+            btn = QPushButton(label)
+            btn.setObjectName("aiKeyWide")
+            btn.setFocusPolicy(Qt.NoFocus)
+            btn.setMinimumHeight(46)
+            if action == "space":
+                btn.clicked.connect(lambda: self.handle_ai_keyboard_action("space"))
+            elif action == "backspace":
+                btn.clicked.connect(lambda: self.handle_ai_keyboard_action("backspace"))
+            elif action == "clear":
+                btn.clicked.connect(self.clear_ai_question_text)
+            elif action == "send":
+                btn.clicked.connect(self.ask_ai_text)
+            elif action == "hide":
+                btn.clicked.connect(lambda: self.ai_keyboard_panel.hide())
+            elif action == "lang":
+                self.ai_keyboard_lang_btn = btn
+                btn.clicked.connect(self.toggle_ai_input_language)
+            bottom.addWidget(btn, stretch)
+        keyboard_layout.addLayout(bottom)
+        self.ai_keyboard_panel.hide()
+        parent_layout.addWidget(self.ai_keyboard_panel)
+
+    def _make_ai_key_button(self, key):
+        btn = QPushButton(key)
+        btn.setObjectName("aiKeyBtn")
+        btn.setFocusPolicy(Qt.NoFocus)
+        btn.setFixedSize(50, 44)
+        btn.clicked.connect(lambda _, k=key: self.handle_ai_keyboard_action("key", k))
+        return btn
 
     def _build_log_page(self):
         outer = QVBoxLayout(self.log_page)
@@ -2334,6 +2876,45 @@ class AquaponicsQtWindow(QMainWindow):
         self.full_log_view = QPlainTextEdit()
         self.full_log_view.setReadOnly(True)
         layout.addWidget(self.full_log_view)
+        outer.addWidget(group, 1)
+
+    def _build_alert_page(self):
+        outer = QVBoxLayout(self.alert_page)
+        outer.setContentsMargins(16, 14, 16, 14)
+        outer.setSpacing(12)
+        self._page_header(outer, TXT["alert_center"])
+
+        summary = QHBoxLayout()
+        summary.setSpacing(12)
+        self.alert_active_label = QLabel("0")
+        self.alert_sensor_label = QLabel("0")
+        self.alert_comm_label = QLabel("0")
+        self.alert_remote_label = QLabel("0")
+        for title, label in [
+            (TXT["alert_active"], self.alert_active_label),
+            (TXT["sensor_anomaly"], self.alert_sensor_label),
+            (TXT["comm_anomaly"], self.alert_comm_label),
+            (TXT["remote_control"], self.alert_remote_label),
+        ]:
+            card = QFrame()
+            card.setObjectName("alertSummaryCard")
+            layout = QVBoxLayout(card)
+            layout.setContentsMargins(14, 12, 14, 12)
+            t = QLabel(title)
+            t.setObjectName("alertSummaryTitle")
+            label.setObjectName("alertSummaryValue")
+            layout.addWidget(t)
+            layout.addWidget(label)
+            summary.addWidget(card)
+        outer.addLayout(summary)
+
+        group = QGroupBox(TXT["alert_history"])
+        layout = QVBoxLayout(group)
+        self.alert_view = QPlainTextEdit()
+        self.alert_view.setReadOnly(True)
+        self.alert_view.setObjectName("alertView")
+        self.alert_view.setPlainText(TXT["alert_empty"])
+        layout.addWidget(self.alert_view)
         outer.addWidget(group, 1)
 
     def _build_data_page(self):
@@ -2455,8 +3036,982 @@ class AquaponicsQtWindow(QMainWindow):
 
     def goto_page(self, idx):
         self.stack.setCurrentIndex(idx)
+        if idx != PAGE_AI:
+            self.hide_ai_keyboard()
         if idx == PAGE_DATA:
             self.refresh_data_page()
+
+    def eventFilter(self, obj, event):
+        if obj is getattr(self, "ai_question_edit", None) and event.type() in {QEvent.FocusIn, QEvent.MouseButtonPress}:
+            QTimer.singleShot(0, self.show_virtual_keyboard)
+            return super().eventFilter(obj, event)
+        if event.type() == QEvent.MouseButtonPress and self._should_hide_ai_keyboard(obj, event):
+            self.hide_ai_keyboard()
+        return super().eventFilter(obj, event)
+
+    def _is_child_of(self, obj, parent):
+        current = obj
+        while current is not None:
+            if current is parent:
+                return True
+            try:
+                current = current.parent()
+            except Exception:
+                return False
+        return False
+
+    def _point_inside_widget(self, event, widget):
+        try:
+            point = widget.mapFromGlobal(event.globalPos())
+            return widget.rect().contains(point)
+        except Exception:
+            return False
+
+    def _should_hide_ai_keyboard(self, obj, event):
+        if not hasattr(self, "ai_keyboard_panel") or not self.ai_keyboard_panel.isVisible():
+            return False
+        if obj is getattr(self, "ai_question_edit", None):
+            return False
+        if self._point_inside_widget(event, self.ai_keyboard_panel):
+            return False
+        if self._point_inside_widget(event, self.ai_question_edit):
+            return False
+        if self._is_child_of(obj, self.ai_keyboard_panel):
+            return False
+        return True
+
+    def hide_ai_keyboard(self):
+        if hasattr(self, "ai_keyboard_panel"):
+            self.ai_keyboard_panel.hide()
+        if hasattr(self, "ai_question_edit"):
+            self.ai_question_edit.clearFocus()
+        self.ai_pinyin_buffer = ""
+        self.ai_pinyin_suffix = ""
+        self.ai_candidate_page = 0
+        self._update_ai_candidates()
+
+    def on_ai_question_text_edited(self, text):
+        if self.ai_input_language != "zh":
+            self.ai_pinyin_buffer = ""
+            self.ai_pinyin_suffix = ""
+            self._update_ai_candidates()
+            return
+        match = re.search(r"([A-Za-z][A-Za-z ]{0,63})$", text)
+        self.ai_pinyin_suffix = match.group(1) if match else ""
+        self.ai_pinyin_buffer = self.ai_pinyin_suffix.lower() if match else ""
+        self.ai_candidate_page = 0
+        self._update_ai_candidates()
+
+    def _desktop_env(self):
+        env = os.environ.copy()
+        env.setdefault("DISPLAY", ":0")
+        env.setdefault("XAUTHORITY", "/home/rasp666/.Xauthority")
+        uid = os.getuid() if hasattr(os, "getuid") else 1000
+        env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{uid}")
+        env.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path=/run/user/{uid}/bus")
+        return env
+
+    def _set_system_input_language(self, language):
+        try:
+            env = self._desktop_env()
+            if shutil.which("ibus"):
+                engine = "libpinyin" if language == "zh" else "xkb:us::eng"
+                subprocess.run(["ibus", "engine", engine], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, timeout=2)
+                return True
+            if shutil.which("fcitx5-remote"):
+                subprocess.run(["fcitx5-remote", "-o" if language == "zh" else "-c"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, timeout=2)
+                return True
+            if shutil.which("fcitx-remote"):
+                subprocess.run(["fcitx-remote", "-o" if language == "zh" else "-c"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, timeout=2)
+                return True
+        except Exception as exc:
+            self.append_log(f"输入法切换失败：{exc}")
+        return False
+
+    def _send_system_key(self, key):
+        if not shutil.which("xdotool"):
+            return False
+        try:
+            self.ai_question_edit.setFocus()
+            subprocess.run(
+                ["xdotool", "key", "--clearmodifiers", key],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=self._desktop_env(),
+                timeout=2,
+            )
+            return True
+        except Exception as exc:
+            self.append_log(f"屏幕键盘按键失败：{exc}")
+            return False
+
+    def _lazy_pinyin_engine(self):
+        if hasattr(self, "_pinyin_engine_checked"):
+            return getattr(self, "_pinyin_engine", None)
+        self._pinyin_engine_checked = True
+        self._pinyin_engine = None
+        try:
+            from Pinyin2Hanzi import DefaultDagParams, dag
+
+            self._pinyin_engine = (DefaultDagParams(), dag)
+        except Exception:
+            self._pinyin_engine = None
+        return self._pinyin_engine
+
+    def _split_pinyin_syllables(self, raw):
+        pinyin = re.sub(r"[^a-z]", "", (raw or "").lower())
+        if not pinyin:
+            return []
+        syllables = [
+            "zhuang", "chuang", "shuang", "zhang", "chang", "shang", "zhong", "chong", "sheng", "cheng",
+            "uang", "iang", "iong", "ang", "eng", "ing", "ong",
+            "zhai", "chai", "shai", "zhao", "chao", "shao", "zhou", "chou", "shou", "zhan", "chan", "shan",
+            "zhen", "chen", "shen", "zhu", "chu", "shu", "zhi", "chi", "shi", "zhe", "che", "she",
+            "bai", "bei", "bao", "ban", "ben", "bang", "beng", "bian", "biao", "bie", "bin", "bing", "bo", "bu",
+            "cai", "cao", "can", "cen", "cang", "ceng", "cong", "cou", "cu", "cuan", "cui", "cun", "cuo",
+            "dai", "dei", "dao", "dan", "den", "dang", "deng", "dian", "diao", "die", "ding", "diu", "dong", "dou", "du", "duan", "dui", "dun", "duo",
+            "gai", "gei", "gao", "gan", "gen", "gang", "geng", "gong", "gou", "gua", "guai", "guan", "guang", "gui", "gun", "guo",
+            "hai", "hei", "hao", "han", "hen", "hang", "heng", "hong", "hou", "hua", "huai", "huan", "huang", "hui", "hun", "huo",
+            "jia", "jian", "jiang", "jiao", "jie", "jin", "jing", "jiong", "jiu", "juan", "jue", "jun",
+            "kai", "kei", "kao", "kan", "ken", "kang", "keng", "kong", "kou", "kua", "kuai", "kuan", "kuang", "kui", "kun", "kuo",
+            "lai", "lei", "lao", "lan", "lang", "leng", "lia", "lian", "liang", "liao", "lie", "lin", "ling", "liu", "long", "lou", "luan", "lue", "lun", "luo",
+            "mai", "mei", "mao", "man", "men", "mang", "meng", "mian", "miao", "mie", "min", "ming", "miu", "mo", "mou", "mu",
+            "nai", "nei", "nao", "nan", "nen", "nang", "neng", "nian", "niang", "niao", "nie", "nin", "ning", "niu", "nong", "nuan", "nue", "nuo",
+            "pai", "pei", "pao", "pan", "pen", "pang", "peng", "pian", "piao", "pie", "pin", "ping", "po", "pou", "pu",
+            "qia", "qian", "qiang", "qiao", "qie", "qin", "qing", "qiong", "qiu", "quan", "que", "qun",
+            "ran", "ren", "rang", "reng", "rong", "rou", "ruan", "rui", "run", "ruo",
+            "sai", "sao", "san", "sen", "sang", "seng", "song", "sou", "suan", "sui", "sun", "suo",
+            "tai", "tei", "tao", "tan", "tang", "teng", "tian", "tiao", "tie", "ting", "tong", "tou", "tuan", "tui", "tun", "tuo",
+            "wai", "wei", "wan", "wen", "wang", "weng", "wo", "wu",
+            "xia", "xian", "xiang", "xiao", "xie", "xin", "xing", "xiong", "xiu", "xuan", "xue", "xun",
+            "yan", "yang", "yao", "ye", "yin", "ying", "yong", "you", "yuan", "yue", "yun",
+            "zan", "zen", "zang", "zeng", "zong", "zou", "zuan", "zui", "zun", "zuo",
+            "ai", "an", "ao", "ba", "bo", "bi", "bu", "ca", "ce", "ci", "cu", "da", "de", "di", "du", "fa", "fo", "fu",
+            "ga", "ge", "gu", "ha", "he", "hu", "ji", "ju", "ka", "ke", "ku", "la", "le", "li", "lu", "lv",
+            "ma", "me", "mi", "mu", "na", "ne", "ni", "nu", "nv", "ou", "pa", "po", "pi", "pu", "qi", "qu",
+            "re", "ri", "ru", "sa", "se", "si", "su", "ta", "te", "ti", "tu", "wa", "xi", "xu", "ya", "yi", "yo", "yu",
+            "za", "ze", "zi", "zu", "a", "e", "o",
+        ]
+        idx = 0
+        result = []
+        while idx < len(pinyin):
+            matched = None
+            for syllable in syllables:
+                if pinyin.startswith(syllable, idx):
+                    matched = syllable
+                    break
+            if not matched:
+                return []
+            result.append("v" if matched == "lv" else matched)
+            idx += len(matched)
+        return result
+
+    def clear_ai_question_text(self):
+        self.ai_pinyin_buffer = ""
+        self.ai_pinyin_suffix = ""
+        self.ai_candidate_page = 0
+        self.ai_question_edit.clear()
+        self._update_ai_candidates()
+
+    def _replace_ai_text_suffix(self, suffix, replacement):
+        text = self.ai_question_edit.text()
+        if suffix and text.endswith(suffix):
+            self.ai_question_edit.setText(text[: -len(suffix)] + replacement)
+        else:
+            self.ai_question_edit.insert(replacement)
+
+    def _domain_lexicon(self):
+        return [
+            ("一亩通", "yimutong", 1000),
+            ("晨旭农业", "chenxunongye", 990),
+            ("湖南晨旭农业科技有限公司", "hunanchenxunongyekejiyouxiangongsi", 980),
+            ("鱼菜共生", "yucaigongsheng", 970),
+            ("鱼菜共生系统", "yucaigongshengxitong", 965),
+            ("智慧农业", "zhihuinongye", 950),
+            ("智能农业", "zhinengnongye", 940),
+            ("生态鲈鱼", "shengtailuyu", 930),
+            ("加州鲈", "jiazhoulu", 920),
+            ("鸭嘴鱼", "yazuiyu", 910),
+            ("吊水鱼", "diaoshuiyu", 900),
+            ("循环水养殖", "xunhuanshuiyangzhi", 890),
+            ("立体种植", "litizhongzhi", 880),
+            ("水质监测", "shuizhijiance", 870),
+            ("溶氧", "rongyang", 860),
+            ("氨氮", "andan", 850),
+            ("亚硝酸盐", "yaxiaosuanyan", 840),
+            ("pH值", "phzhi", 830),
+            ("电导率", "diandaolv", 820),
+            ("水温", "shuiwen", 810),
+            ("水位", "shuiwei", 805),
+            ("液位", "yewei", 800),
+            ("流速", "liusu", 795),
+            ("流量", "liuliang", 790),
+            ("累计流量", "leijiliuliang", 785),
+            ("水泵", "shuibeng", 780),
+            ("增氧泵", "zengyangbeng", 775),
+            ("增氧", "zengyang", 770),
+            ("补光灯", "buguangdeng", 760),
+            ("投喂机", "touweiji", 750),
+            ("继电器", "jidianqi", 740),
+            ("水位传感器", "shuiweichuanganqi", 730),
+            ("水温传感器", "shuiwenchuanganqi", 720),
+            ("流量传感器", "liuliangchuanganqi", 710),
+            ("树莓派", "shumeipai", 700),
+            ("输入法", "shurufa", 690),
+            ("Modbus", "modbus", 680),
+            ("RS485", "rs485", 670),
+            ("设备状态", "shebeizhuangtai", 660),
+            ("系统状态", "xitongzhuangtai", 650),
+            ("告警中心", "gaojingzhongxin", 640),
+            ("报警中心", "baojingzhongxin", 635),
+            ("开始采集", "kaishicaiji", 630),
+            ("停止采集", "tingzhicaiji", 620),
+            ("紧急停机", "jinjitingji", 610),
+            ("初始化所有设备", "chushihuasuoyoushebei", 600),
+            ("零农残", "lingnongcan", 590),
+            ("零重金属", "lingzhongjinshu", 580),
+            ("零抗生素", "lingkangshengsu", 570),
+            ("国家级食品安全追溯认证", "guojiajishipinanquanzhuisurenzheng", 560),
+            ("生态循环种养系统", "shengtaixunhuanzhongyangxitong", 550),
+            ("高密度循环水养殖", "gaomiduxunhuanshuiyangzhi", 540),
+        ]
+
+    def _lexicon_keys(self, pinyin):
+        full = re.sub(r"[^a-z0-9]", "", (pinyin or "").lower())
+        syllables = self._split_pinyin_syllables(full)
+        initials = "".join(s[0] for s in syllables) if syllables else full
+        mixed = []
+        if syllables:
+            mixed.append(syllables[0] + "".join(s[0] for s in syllables[1:]))
+            if len(syllables) > 2:
+                mixed.append("".join(syllables[:2]) + "".join(s[0] for s in syllables[2:]))
+        return {full, initials, *mixed}
+
+    def _fuzzy_pinyin_key(self, value):
+        value = re.sub(r"[^a-z0-9]", "", (value or "").lower())
+        value = value.replace("zh", "z").replace("ch", "c").replace("sh", "s")
+        value = value.replace("l", "n").replace("f", "h")
+        return value
+
+    def _learned_lexicon(self):
+        items = []
+        for word, meta in self.user_lexicon.items():
+            if isinstance(meta, dict):
+                pinyin = meta.get("pinyin", "")
+                weight = int(meta.get("weight", 1))
+            else:
+                pinyin = ""
+                weight = int(meta or 1)
+            if pinyin:
+                items.append((word, pinyin, 1200 + weight))
+        return items
+
+    def _lexicon_candidates(self, raw):
+        query = re.sub(r"[^a-z0-9]", "", (raw or "").lower())
+        if not query:
+            return []
+        query_fuzzy = self._fuzzy_pinyin_key(query)
+        scored = {}
+        for word, pinyin, base_weight in [*self._domain_lexicon(), *self._learned_lexicon()]:
+            keys = self._lexicon_keys(pinyin)
+            fuzzy_keys = {self._fuzzy_pinyin_key(k) for k in keys}
+            score = 0
+            if query in keys:
+                score = base_weight + 500
+            elif any(k.startswith(query) for k in keys):
+                score = base_weight + 260
+            elif query_fuzzy in fuzzy_keys:
+                score = base_weight + 210
+            elif any(k.startswith(query_fuzzy) for k in fuzzy_keys):
+                score = base_weight + 130
+            if score:
+                scored[word] = max(scored.get(word, 0), score)
+        return [word for word, _ in sorted(scored.items(), key=lambda item: (-item[1], item[0]))]
+
+    def _pinyin_candidates(self, raw):
+        pinyin = re.sub(r"[^a-z]", "", (raw or "").lower())
+        if not pinyin:
+            return []
+        candidates = self._lexicon_candidates(raw)
+        domain_map = {
+            "kankan": ["看看"],
+            "bangwo": ["帮我"],
+            "qingbangwo": ["请帮我"],
+            "chakan": ["查看", "察看"],
+            "dakai": ["打开"],
+            "guanbi": ["关闭"],
+            "quanbuguanbi": ["全部关闭"],
+            "quanbukaishebei": ["全部开设备"],
+            "shuiwen": ["水温"],
+            "shuiwei": ["水位"],
+            "yewei": ["液位"],
+            "liusu": ["流速"],
+            "liuliang": ["流量"],
+            "leijiliuliang": ["累计流量"],
+            "shebei": ["设备"],
+            "xitong": ["系统"],
+            "zhuangtai": ["状态"],
+            "baojing": ["报警"],
+            "gaojing": ["告警"],
+            "zhongxin": ["中心"],
+            "yunxingrizhi": ["运行日志"],
+            "shuju": ["数据"],
+            "shexiangtou": ["摄像头"],
+            "huamian": ["画面"],
+            "kaishicaiji": ["开始采集"],
+            "tingzhicaiji": ["停止采集"],
+            "zengyang": ["增氧"],
+            "shuibeng": ["水泵"],
+            "jinjitingji": ["紧急停机"],
+            "chushihua": ["初始化"],
+            "suoyoushebei": ["所有设备"],
+            "anquanhusuo": ["安全互锁"],
+            "wifipeizhi": ["WiFi配置"],
+            "lianjiewifi": ["连接WiFi"],
+            "duankailianjie": ["断开连接"],
+        }
+        for word in domain_map.get(pinyin, []):
+            if word not in candidates:
+                candidates.append(word)
+        engine = self._lazy_pinyin_engine()
+        syllables = self._split_pinyin_syllables(pinyin)
+        if engine and syllables:
+            params, dag_func = engine
+            try:
+                for item in dag_func(params, tuple(syllables), path_num=8, log=True):
+                    word = "".join(item.path)
+                    if word and word not in candidates:
+                        candidates.append(word)
+            except Exception:
+                pass
+        candidate_map = {
+            "ni": ["你", "拟", "呢", "尼"],
+            "hao": ["好", "号", "耗", "浩"],
+            "nihao": ["你好", "你号", "拟好", "倪浩"],
+            "wo": ["我", "握", "窝"],
+            "yao": ["要", "药", "摇"],
+            "woyao": ["我要", "我药", "握要"],
+            "qing": ["请", "清", "轻", "情"],
+            "wen": ["问", "温", "文"],
+            "qingwen": ["请问", "清温", "请稳"],
+            "bangwo": ["帮我", "邦我"],
+            "qingbangwo": ["请帮我", "请帮沃"],
+            "chakan": ["查看", "察看", "查勘"],
+            "kankan": ["看看", "坎坎"],
+            "dakai": ["打开", "大开"],
+            "guanbi": ["关闭", "管壁"],
+            "quanbuguanbi": ["全部关闭"],
+            "shuiwen": ["水温", "水文"],
+            "shuiwei": ["水位", "水围"],
+            "yewei": ["液位", "夜位"],
+            "liusu": ["流速"],
+            "liuliang": ["流量"],
+            "leijiliuliang": ["累计流量"],
+            "shebei": ["设备"],
+            "xitong": ["系统"],
+            "zhuangtai": ["状态"],
+            "baojing": ["报警", "保警"],
+            "gaojing": ["告警", "高警"],
+            "zhongxin": ["中心"],
+            "yunxingrizhi": ["运行日志"],
+            "shuju": ["数据"],
+            "shexiangtou": ["摄像头"],
+            "kaishicaiji": ["开始采集"],
+            "tingzhicaiji": ["停止采集"],
+            "zengyang": ["增氧"],
+            "shuibeng": ["水泵"],
+            "jinjitingji": ["紧急停机"],
+            "chushihua": ["初始化"],
+            "suoyoushebei": ["所有设备"],
+            "anquanhusuo": ["安全互锁"],
+        }
+        for word in candidate_map.get(pinyin, []):
+            if word not in candidates:
+                candidates.append(word)
+        if not candidates:
+            fallback = self._convert_pinyin_buffer(pinyin)
+            if fallback and fallback != pinyin:
+                candidates.append(fallback)
+        return candidates[:9]
+
+    def _update_ai_candidates(self):
+        if not hasattr(self, "ai_candidate_bar"):
+            return
+        while self.ai_candidate_layout.count():
+            item = self.ai_candidate_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+        candidates = self._pinyin_candidates(self.ai_pinyin_buffer) if self.ai_input_language == "zh" else []
+        self.ai_candidate_cache = candidates
+        if not candidates:
+            self.ai_candidate_bar.hide()
+            return
+        page_size = 5
+        max_page = max(0, (len(candidates) - 1) // page_size)
+        self.ai_candidate_page = max(0, min(self.ai_candidate_page, max_page))
+        start = self.ai_candidate_page * page_size
+        shown = candidates[start : start + page_size]
+        pinyin_label = QLabel(self.ai_pinyin_buffer.strip())
+        pinyin_label.setObjectName("aiCandidatePinyin")
+        self.ai_candidate_layout.addWidget(pinyin_label)
+        for offset, candidate in enumerate(shown, start=1):
+            number = offset if self.ai_candidate_page == 0 else start + offset
+            btn = QPushButton(f"{number} {candidate}")
+            btn.setObjectName("aiCandidateBtn")
+            btn.setFocusPolicy(Qt.NoFocus)
+            btn.setMinimumHeight(30)
+            btn.clicked.connect(lambda _, text=candidate: self._commit_ai_candidate(text))
+            self.ai_candidate_layout.addWidget(btn)
+        if self.ai_candidate_page > 0:
+            prev_btn = QPushButton("上一页")
+            prev_btn.setObjectName("aiCandidateNavBtn")
+            prev_btn.setFocusPolicy(Qt.NoFocus)
+            prev_btn.clicked.connect(lambda: self.flip_ai_candidate_page(-1))
+            self.ai_candidate_layout.addWidget(prev_btn)
+        if self.ai_candidate_page < max_page:
+            next_btn = QPushButton("下一页")
+            next_btn.setObjectName("aiCandidateNavBtn")
+            next_btn.setFocusPolicy(Qt.NoFocus)
+            next_btn.clicked.connect(lambda: self.flip_ai_candidate_page(1))
+            self.ai_candidate_layout.addWidget(next_btn)
+        self.ai_candidate_layout.addStretch(1)
+        self.ai_candidate_bar.show()
+
+    def flip_ai_candidate_page(self, direction):
+        self.ai_candidate_page += direction
+        self._update_ai_candidates()
+
+    def _commit_ai_candidate(self, candidate):
+        if not candidate:
+            return
+        self._replace_ai_text_suffix(self.ai_pinyin_suffix or self.ai_pinyin_buffer, candidate)
+        self._remember_user_word(candidate, self.ai_pinyin_buffer)
+        self.ai_pinyin_buffer = ""
+        self.ai_pinyin_suffix = ""
+        self.ai_candidate_page = 0
+        self._update_ai_candidates()
+        self.ai_question_edit.setFocus()
+
+    def _convert_pinyin_buffer(self, raw):
+        pinyin = re.sub(r"[^a-z]", "", (raw or "").lower())
+        if not pinyin:
+            return ""
+        phrase_map = {
+            "nihao": "你好",
+            "woyao": "我要",
+            "qingwen": "请问",
+            "qingbangwo": "请帮我",
+            "bangwo": "帮我",
+            "chakan": "查看",
+            "kankan": "看看",
+            "dakai": "打开",
+            "guanbi": "关闭",
+            "quanbuguanbi": "全部关闭",
+            "quanbukaishebei": "全部开设备",
+            "shuiwen": "水温",
+            "shuiwei": "水位",
+            "yewei": "液位",
+            "liusu": "流速",
+            "liuliang": "流量",
+            "leijiliuliang": "累计流量",
+            "shebei": "设备",
+            "xitong": "系统",
+            "zhuangtai": "状态",
+            "baojing": "报警",
+            "gaojing": "告警",
+            "zhongxin": "中心",
+            "yunxingrizhi": "运行日志",
+            "shuju": "数据",
+            "shexiangtou": "摄像头",
+            "huamian": "画面",
+            "kaishicaiji": "开始采集",
+            "tingzhicaiji": "停止采集",
+            "zengyang": "增氧",
+            "shuibeng": "水泵",
+            "jinjitingji": "紧急停机",
+            "chushihua": "初始化",
+            "suoyoushebei": "所有设备",
+            "anquanhusuo": "安全互锁",
+        }
+        if pinyin in phrase_map:
+            return phrase_map[pinyin]
+        syllable_map = {
+            "a": "啊", "ai": "爱", "an": "安", "ang": "昂", "ao": "奥",
+            "ba": "把", "bai": "白", "ban": "办", "bang": "帮", "bao": "报", "bei": "备", "beng": "泵", "bi": "闭", "bu": "部",
+            "cai": "采", "cha": "查", "chan": "传", "chang": "常", "che": "车", "cheng": "成", "chi": "吃", "chong": "充", "chu": "初", "chuan": "传", "ci": "次",
+            "da": "打", "dai": "带", "dan": "单", "dao": "到", "de": "的", "deng": "等", "di": "第", "dian": "电", "dong": "动", "du": "读",
+            "fa": "发", "fan": "返", "fang": "放", "fei": "非", "fen": "分", "feng": "风", "fu": "复",
+            "gai": "改", "gao": "告", "ge": "个", "gen": "根", "gong": "共", "guan": "关", "guang": "光", "gui": "规",
+            "hao": "好", "he": "和", "hei": "黑", "hen": "很", "hou": "后", "hua": "画", "huan": "换", "hui": "回",
+            "ji": "计", "jia": "加", "jian": "检", "jiang": "降", "jiao": "叫", "jie": "接", "jin": "紧", "jing": "警", "ju": "据",
+            "kai": "开", "kan": "看", "kong": "空",
+            "la": "拉", "lai": "来", "lan": "览", "lei": "累", "li": "理", "lian": "连", "liang": "量", "liu": "流", "lu": "路",
+            "ma": "吗", "mei": "没", "men": "们", "mian": "面",
+            "ni": "你", "neng": "能",
+            "pai": "排", "pan": "盘", "pei": "配", "pin": "拼",
+            "qi": "器", "qing": "请", "qu": "去", "quan": "全",
+            "ri": "日", "ru": "入", "ruan": "软", "run": "润",
+            "san": "三", "se": "色", "she": "设", "shen": "深", "sheng": "声", "shi": "始", "shu": "数", "shui": "水", "shuo": "说", "su": "速", "suo": "所",
+            "ta": "它", "tai": "态", "ti": "提", "ting": "停", "tong": "统", "tou": "头",
+            "wei": "位", "wen": "温", "wo": "我",
+            "xi": "系", "xiang": "像", "xiao": "小", "xin": "心", "xing": "行",
+            "yao": "要", "ye": "液", "yi": "一", "you": "有", "yun": "运", "yang": "氧",
+            "zai": "在", "zeng": "增", "zha": "查", "zhang": "常", "zhe": "这", "zhi": "志", "zhong": "中", "zhuang": "状",
+        }
+        syllables = sorted(syllable_map, key=len, reverse=True)
+        result = []
+        idx = 0
+        while idx < len(pinyin):
+            matched = None
+            for syllable in syllables:
+                if pinyin.startswith(syllable, idx):
+                    matched = syllable
+                    break
+            if matched:
+                result.append(syllable_map[matched])
+                idx += len(matched)
+            else:
+                result.append(pinyin[idx])
+                idx += 1
+        return "".join(result)
+
+    def handle_ai_keyboard_action(self, action, key=""):
+        self.ai_question_edit.setFocus()
+        if action == "key":
+            if self.ai_input_language == "zh" and key.isdigit() and self.ai_pinyin_buffer:
+                candidates = self._pinyin_candidates(self.ai_pinyin_buffer)
+                idx = self.ai_candidate_page * 5 + int(key) - 1
+                if 0 <= idx < len(candidates):
+                    self._commit_ai_candidate(candidates[idx])
+                    return
+            if self.ai_input_language == "zh" and key.isalpha():
+                self.ai_pinyin_buffer += key.lower()
+                self.ai_pinyin_suffix += key.lower()
+                self.ai_candidate_page = 0
+                self.ai_question_edit.insert(key.lower())
+                self._update_ai_candidates()
+                return
+            self.ai_pinyin_buffer = ""
+            self.ai_pinyin_suffix = ""
+            self.ai_candidate_page = 0
+            self._update_ai_candidates()
+            self.ai_question_edit.insert(key)
+            return
+        if action == "space":
+            if self.ai_input_language == "zh" and self.ai_pinyin_buffer:
+                candidates = self._pinyin_candidates(self.ai_pinyin_buffer)
+                self._commit_ai_candidate(candidates[0] if candidates else self._convert_pinyin_buffer(self.ai_pinyin_buffer))
+                return
+            self.ai_pinyin_buffer = ""
+            self.ai_pinyin_suffix = ""
+            self.ai_candidate_page = 0
+            self._update_ai_candidates()
+            self.ai_question_edit.insert(" ")
+            return
+        if action == "backspace":
+            if self.ai_pinyin_buffer:
+                self.ai_pinyin_buffer = self.ai_pinyin_buffer[:-1]
+            if self.ai_pinyin_suffix:
+                self.ai_pinyin_suffix = self.ai_pinyin_suffix[:-1]
+            self.ai_candidate_page = 0
+            self.ai_question_edit.backspace()
+            self._update_ai_candidates()
+
+    def show_virtual_keyboard(self):
+        if hasattr(self, "ai_keyboard_panel"):
+            self.ai_keyboard_panel.show()
+            self.ai_question_edit.setFocus()
+            return
+
+    def toggle_ai_input_language(self):
+        target_zh = self.ai_input_language != "zh"
+        self.ai_input_language = "zh" if target_zh else "en"
+        if self.ai_input_language != "zh":
+            self.ai_pinyin_buffer = ""
+            self._update_ai_candidates()
+        changed = True
+        if hasattr(self, "ai_lang_btn"):
+            self.ai_lang_btn.setText(TXT["ai_lang_zh"] if self.ai_input_language == "zh" else TXT["ai_lang_en"])
+        if hasattr(self, "ai_keyboard_lang_btn"):
+            self.ai_keyboard_lang_btn.setText(TXT["ai_lang_zh"] if self.ai_input_language == "zh" else TXT["ai_lang_en"])
+        if not changed:
+            self.append_log("未发现可切换的中文输入法：请安装并启用 IBus libpinyin 或 Fcitx5")
+        self.show_virtual_keyboard()
+
+    def open_wifi_config_dialog(self):
+        self.wifi_dialog = QDialog(self)
+        self.wifi_dialog.setWindowTitle("WLAN")
+        self.wifi_dialog.setModal(True)
+        self.wifi_dialog.resize(560, 520)
+        self.wifi_dialog.setMaximumHeight(540)
+        root = QVBoxLayout(self.wifi_dialog)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        header = QHBoxLayout()
+        header.setContentsMargins(10, 10, 10, 10)
+        back_btn = QPushButton("<")
+        back_btn.setObjectName("wifiBackBtn")
+        back_btn.setFixedSize(60, 52)
+        title = QLabel("WLAN")
+        title.setObjectName("wifiTitle")
+        self.wifi_radio_btn = QPushButton("开启")
+        self.wifi_radio_btn.setObjectName("wifiToggleBtn")
+        self.wifi_radio_btn.setCheckable(True)
+        self.wifi_radio_btn.setChecked(self._wifi_radio_enabled())
+        self.wifi_radio_btn.clicked.connect(lambda: self.toggle_wifi_radio())
+        back_btn.clicked.connect(self.wifi_dialog.reject)
+        header.addWidget(back_btn)
+        header.addWidget(title, 1)
+        header.addWidget(self.wifi_radio_btn)
+        root.addLayout(header)
+
+        self.wifi_list_scroll = QScrollArea()
+        self.wifi_list_scroll.setObjectName("wifiListScroll")
+        self.wifi_list_scroll.setWidgetResizable(True)
+        self.wifi_list_scroll.setFrameShape(QFrame.NoFrame)
+        self._enable_touch_scroll(self.wifi_list_scroll)
+        self.wifi_list_widget = QWidget()
+        self.wifi_list_layout = QVBoxLayout(self.wifi_list_widget)
+        self.wifi_list_layout.setContentsMargins(0, 0, 0, 0)
+        self.wifi_list_layout.setSpacing(0)
+        self.wifi_list_scroll.setWidget(self.wifi_list_widget)
+        root.addWidget(self.wifi_list_scroll, 1)
+
+        footer = QHBoxLayout()
+        footer.setContentsMargins(18, 10, 18, 10)
+        more_btn = QPushButton(TXT["wifi_more_settings"])
+        more_btn.setObjectName("wifiTextBtn")
+        refresh_btn = QPushButton(TXT["wifi_refresh"])
+        refresh_btn.setObjectName("wifiIconBtn")
+        refresh_btn.clicked.connect(lambda: self.refresh_wifi_network_list(False))
+        more_btn.clicked.connect(lambda: (self.wifi_dialog.accept(), self.goto_page(PAGE_SETTING)))
+        footer.addWidget(more_btn, 1)
+        footer.addWidget(refresh_btn)
+        root.addLayout(footer)
+
+        self.refresh_wifi_network_list()
+        self.wifi_dialog.exec_()
+
+    def _split_nmcli_fields(self, line):
+        fields = []
+        current = []
+        escaped = False
+        for ch in line.rstrip("\n"):
+            if escaped:
+                current.append(ch)
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == ":":
+                fields.append("".join(current))
+                current = []
+            else:
+                current.append(ch)
+        fields.append("".join(current))
+        return fields
+
+    def _wifi_device(self):
+        try:
+            out = subprocess.check_output(["nmcli", "-t", "-f", "DEVICE,TYPE,STATE", "dev", "status"], stderr=subprocess.DEVNULL, text=True)
+            for line in out.splitlines():
+                parts = self._split_nmcli_fields(line)
+                if len(parts) >= 2 and parts[1] == "wifi":
+                    return parts[0]
+        except Exception:
+            pass
+        return "wlan0"
+
+    def _wifi_radio_enabled(self):
+        try:
+            out = subprocess.check_output(["nmcli", "radio", "wifi"], stderr=subprocess.DEVNULL, text=True).strip().lower()
+            return out in {"enabled", "on", "yes"}
+        except Exception:
+            return True
+
+    def _network_control_requires_auth(self):
+        try:
+            out = subprocess.check_output(["nmcli", "general", "permissions"], stderr=subprocess.DEVNULL, text=True)
+            for line in out.splitlines():
+                if "org.freedesktop.NetworkManager.network-control" in line:
+                    return line.split()[-1] == "auth"
+        except Exception:
+            pass
+        return False
+
+    def _ensure_wifi_auth_password(self):
+        if self.wifi_scan_password:
+            return True
+        if not self._network_control_requires_auth():
+            return True
+        password, ok = QInputDialog.getText(
+            self,
+            TXT["wifi_auth_refresh"],
+            TXT["wifi_system_password"],
+            QLineEdit.Password,
+        )
+        if not ok:
+            return False
+        self.wifi_scan_password = password
+        return True
+
+    def toggle_wifi_radio(self):
+        enabled = bool(self.wifi_radio_btn.isChecked()) if hasattr(self, "wifi_radio_btn") else True
+        state = "on" if enabled else "off"
+        try:
+            subprocess.run(["nmcli", "radio", "wifi", state], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8)
+        except Exception as exc:
+            self.append_log(f"WiFi开关失败：{exc}")
+        self.refresh_wifi_network_list()
+
+    def refresh_wifi_network_list(self, force_auth=False):
+        password = self.wifi_scan_password
+        if force_auth:
+            password, ok = QInputDialog.getText(
+                self,
+                TXT["wifi_auth_refresh"],
+                TXT["wifi_system_password"],
+                QLineEdit.Password,
+            )
+            if not ok:
+                return
+            self.wifi_scan_password = password
+        if hasattr(self, "wifi_list_layout"):
+            while self.wifi_list_layout.count():
+                item = self.wifi_list_layout.takeAt(0)
+                widget = item.widget()
+                if widget is not None:
+                    widget.deleteLater()
+            loading = QLabel("正在搜索 WiFi...")
+            loading.setObjectName("wifiLoading")
+            loading.setAlignment(Qt.AlignCenter)
+            self.wifi_list_layout.addWidget(loading)
+
+        def worker():
+            try:
+                networks = self.scan_wifi_networks(password=password)
+                self.wifi_scan_ready.emit(networks, "")
+            except Exception as exc:
+                try:
+                    networks = self.scan_wifi_networks(password="", rescan_mode="auto")
+                except Exception:
+                    networks = []
+                self.wifi_scan_ready.emit(networks, str(exc))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def scan_wifi_networks(self, password="", rescan_mode="yes"):
+        if not shutil.which("nmcli"):
+            raise RuntimeError("未安装 nmcli")
+        list_rescan_mode = rescan_mode
+        if rescan_mode == "yes":
+            scan = subprocess.run(
+                ["nmcli", "device", "wifi", "rescan"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=15,
+            )
+            if scan.returncode != 0:
+                message = (scan.stderr or scan.stdout or "").strip()
+                if password:
+                    sudo_scan = subprocess.run(
+                        ["sudo", "-S", "nmcli", "device", "wifi", "rescan"],
+                        input=password + "\n",
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        timeout=20,
+                    )
+                    if sudo_scan.returncode != 0:
+                        raise RuntimeError((sudo_scan.stderr or sudo_scan.stdout or message).strip())
+                else:
+                    raise RuntimeError(message or TXT["wifi_auth_hint"])
+            time.sleep(3)
+            list_rescan_mode = "no"
+        out = subprocess.check_output(
+            ["nmcli", "-t", "-f", "IN-USE,SSID,SECURITY,SIGNAL", "device", "wifi", "list", "--rescan", list_rescan_mode],
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=15,
+        )
+        networks = []
+        seen = set()
+        for line in out.splitlines():
+            parts = self._split_nmcli_fields(line)
+            if len(parts) < 4:
+                continue
+            in_use, ssid, security, signal = parts[:4]
+            ssid = ssid.strip()
+            if not ssid:
+                continue
+            key = (ssid, security)
+            if key in seen and in_use.strip() != "*":
+                continue
+            seen.add(key)
+            try:
+                strength = int(signal)
+            except ValueError:
+                strength = 0
+            networks.append({
+                "ssid": ssid,
+                "security": security.strip(),
+                "signal": strength,
+                "connected": in_use.strip() == "*",
+            })
+        networks.sort(key=lambda item: (not item["connected"], -item["signal"], item["ssid"]))
+        return networks
+
+    def render_wifi_networks(self, networks, error):
+        if not hasattr(self, "wifi_list_layout"):
+            return
+        while self.wifi_list_layout.count():
+            item = self.wifi_list_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+        if error:
+            label = QLabel(f"{TXT['wifi_scan_failed']}：{error}\n{TXT['wifi_auth_hint']}")
+            label.setObjectName("wifiLoading")
+            label.setWordWrap(True)
+            label.setAlignment(Qt.AlignCenter)
+            self.wifi_list_layout.addWidget(label)
+            auth_btn = QPushButton(TXT["wifi_auth_refresh"])
+            auth_btn.setObjectName("wifiConnectBtn")
+            auth_btn.setMinimumHeight(46)
+            auth_btn.clicked.connect(lambda: self.refresh_wifi_network_list(True))
+            self.wifi_list_layout.addWidget(auth_btn, 0, Qt.AlignCenter)
+            if not networks:
+                self.wifi_list_layout.addStretch(1)
+                return
+        if not networks:
+            label = QLabel("未发现 WiFi")
+            label.setObjectName("wifiLoading")
+            label.setAlignment(Qt.AlignCenter)
+            self.wifi_list_layout.addWidget(label)
+            self.wifi_list_layout.addStretch(1)
+            return
+        for network in networks:
+            self.wifi_list_layout.addWidget(self._make_wifi_network_row(network))
+        self.wifi_list_layout.addStretch(1)
+
+    def _make_wifi_network_row(self, network):
+        row = QFrame()
+        row.setObjectName("wifiNetworkRowActive" if network["connected"] else "wifiNetworkRow")
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(22, 14, 22, 14)
+        layout.setSpacing(14)
+        icon = QLabel()
+        icon.setPixmap(self._make_wifi_icon().pixmap(34, 34))
+        layout.addWidget(icon, 0, Qt.AlignTop)
+
+        text_col = QVBoxLayout()
+        name = QLabel(network["ssid"])
+        name.setObjectName("wifiNetworkName")
+        status = TXT["wifi_connected_secure"] if network["connected"] else (TXT["wifi_secured"] if network["security"] else TXT["wifi_open"])
+        detail = QLabel(f"{status}  {network['signal']}%")
+        detail.setObjectName("wifiNetworkDetail")
+        text_col.addWidget(name)
+        text_col.addWidget(detail)
+        layout.addLayout(text_col, 1)
+
+        btn = QPushButton(TXT["wifi_disconnect"] if network["connected"] else TXT["wifi_connect"])
+        btn.setObjectName("wifiDisconnectBtn" if network["connected"] else "wifiConnectBtn")
+        btn.setMinimumHeight(40)
+        if network["connected"]:
+            btn.clicked.connect(self.disconnect_wifi)
+        else:
+            btn.clicked.connect(lambda _, n=network: self.connect_wifi_from_network(n))
+        layout.addWidget(btn, 0, Qt.AlignVCenter)
+        return row
+
+    def connect_wifi_from_network(self, network):
+        password = ""
+        if network.get("security"):
+            password, ok = QInputDialog.getText(
+                self,
+                TXT["wifi_connect"],
+                f"{network['ssid']}\n{TXT['wifi_password']}",
+                QLineEdit.Password,
+            )
+            if not ok:
+                return
+        self.connect_wifi(network["ssid"], password)
+
+    def disconnect_wifi(self):
+        if not shutil.which("nmcli"):
+            QMessageBox.warning(self, TXT["tip"], "未安装 nmcli，无法在界面内配置 WiFi")
+            return
+        if not self._ensure_wifi_auth_password():
+            return
+        device = self._wifi_device()
+        auth_password = self.wifi_scan_password
+        self.append_log(f"正在断开 WiFi：{device}")
+
+        def worker():
+            try:
+                result = subprocess.run(["nmcli", "device", "disconnect", device], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15)
+                if result.returncode != 0 and auth_password:
+                    result = subprocess.run(
+                        ["sudo", "-S", "nmcli", "device", "disconnect", device],
+                        input=auth_password + "\n",
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        timeout=20,
+                    )
+                output = (result.stdout or result.stderr or "").strip()
+                self.wifi_configured.emit(result.returncode == 0, output or device)
+            except Exception as exc:
+                self.wifi_configured.emit(False, str(exc))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def connect_wifi(self, ssid, password):
+        if not shutil.which("nmcli"):
+            QMessageBox.warning(self, TXT["tip"], "未安装 nmcli，无法在界面内配置 WiFi")
+            return
+        if not self._ensure_wifi_auth_password():
+            return
+        auth_password = self.wifi_scan_password
+        self.append_log(f"{TXT['wifi_connecting']} {ssid}")
+
+        def worker():
+            cmd = ["nmcli", "device", "wifi", "connect", ssid]
+            if password:
+                cmd.extend(["password", password])
+            try:
+                result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
+                if result.returncode != 0 and auth_password:
+                    sudo_cmd = ["sudo", "-S", "nmcli", "device", "wifi", "connect", ssid]
+                    if password:
+                        sudo_cmd.extend(["password", password])
+                    result = subprocess.run(
+                        sudo_cmd,
+                        input=auth_password + "\n",
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        timeout=35,
+                    )
+                output = (result.stdout or result.stderr or "").strip()
+                self.wifi_configured.emit(result.returncode == 0, output or ssid)
+            except Exception as exc:
+                self.wifi_configured.emit(False, str(exc))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def on_wifi_configured(self, ok, message):
+        self.update_system_status()
+        if hasattr(self, "wifi_list_layout"):
+            self.refresh_wifi_network_list()
+        if ok:
+            self.append_log(f"{TXT['wifi_connected']}：{message}")
+            QMessageBox.information(self, TXT["tip"], f"{TXT['wifi_connected']}\n{message}")
+        else:
+            self.append_log(f"{TXT['wifi_failed']}：{message}")
+            QMessageBox.warning(self, TXT["tip"], f"{TXT['wifi_failed']}\n{message}")
 
     def _find_logo_path(self):
         base = os.path.dirname(os.path.abspath(__file__))
@@ -2476,6 +4031,50 @@ class AquaponicsQtWindow(QMainWindow):
         except Exception:
             pass
         return {}
+
+    def _load_user_lexicon(self):
+        try:
+            if os.path.exists(self.user_lexicon_path):
+                with open(self.user_lexicon_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    return data
+        except Exception:
+            pass
+        return {}
+
+    def _save_user_lexicon(self):
+        try:
+            with open(self.user_lexicon_path, "w", encoding="utf-8") as f:
+                json.dump(self.user_lexicon, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+
+    def _word_to_pinyin(self, word):
+        try:
+            from pypinyin import lazy_pinyin
+
+            return "".join(lazy_pinyin(word))
+        except Exception:
+            return ""
+
+    def _remember_user_word(self, word, pinyin=""):
+        if not word or not re.search(r"[\u4e00-\u9fff]", word):
+            return
+        pinyin = re.sub(r"[^a-z]", "", (pinyin or "").lower()) or self._word_to_pinyin(word)
+        if not pinyin:
+            return
+        meta = self.user_lexicon.get(word, {})
+        if not isinstance(meta, dict):
+            meta = {"weight": int(meta or 1)}
+        meta["pinyin"] = pinyin
+        meta["weight"] = int(meta.get("weight", 0)) + 1
+        self.user_lexicon[word] = meta
+        self._save_user_lexicon()
+
+    def _learn_words_from_text(self, text):
+        for match in re.finditer(r"[\u4e00-\u9fff]{2,20}", text or ""):
+            self._remember_user_word(match.group(0))
 
     def _save_ui_config(self):
         try:
@@ -2499,7 +4098,7 @@ class AquaponicsQtWindow(QMainWindow):
         )
         if base_url and api_key and model:
             timeout_sec = int(os.getenv("AQUA_LLM_TIMEOUT_SEC", "18"))
-            max_tokens = int(os.getenv("AQUA_LLM_MAX_TOKENS", "180"))
+            max_tokens = int(os.getenv("AQUA_LLM_MAX_TOKENS", "120"))
             return OpenAICompatibleProvider(base_url, api_key, model, timeout_sec=timeout_sec, max_tokens=max_tokens)
         return None
 
@@ -2536,6 +4135,12 @@ class AquaponicsQtWindow(QMainWindow):
                 "last_update": self.latest_data.get("ts_text", "--"),
             },
             "relay": {str(ch): self.relay_states.get(ch, False) for ch in range(1, 9)},
+            "alerts": self.alert_events[:20],
+            "safety": {
+                "pump_channel": PUMP_RELAY_CHANNEL,
+                "min_pump_level": MIN_PUMP_LEVEL,
+                "pump_locked": self._pump_locked_by_level(),
+            },
             "system": {
                 "network": self.net_status_val.text() if hasattr(self, "net_status_val") else "",
                 "signal": self.signal_strength_val.text() if hasattr(self, "signal_strength_val") else "",
@@ -2600,6 +4205,10 @@ class AquaponicsQtWindow(QMainWindow):
             self.voice_overlay.set_status(text)
         self.append_log(f"AI语音：{text}")
 
+    def on_voice_partial_recognized(self, text):
+        if self.voice_overlay is not None and self.voice_overlay.isVisible():
+            self.voice_overlay.set_result(f"正在听：{text}")
+
     def on_voice_recognized(self, text):
         self.last_voice_text = text
         if self.voice_overlay is not None and self.voice_overlay.isVisible():
@@ -2638,7 +4247,10 @@ class AquaponicsQtWindow(QMainWindow):
         if not new_title:
             new_title = TXT["header_title"]
         self.home_title_text = new_title
-        self.home_title_label.setText(new_title)
+        if hasattr(self, "global_title_label"):
+            self.global_title_label.setText(new_title)
+        if hasattr(self, "home_title_label"):
+            self.home_title_label.setText(new_title)
         self.ui_config["home_title"] = new_title
         if self._save_ui_config():
             self.append_log(f"{TXT['save_ok']}：{new_title}")
@@ -2650,6 +4262,134 @@ class AquaponicsQtWindow(QMainWindow):
         self.setStyleSheet(
             """
             QMainWindow { background-color: #e9f1f6; }
+            QFrame#globalHeader {
+                background: #ffffff;
+                border-bottom: 1px solid #d9e2ec;
+            }
+            QLabel#globalTitle {
+                font-size: 28px;
+                font-weight: 800;
+                color: #102a43;
+            }
+            QPushButton#globalAlertBtn {
+                background: #e6f4f6;
+                color: #0f5f6b;
+                border: none;
+                border-radius: 18px;
+                min-height: 38px;
+                padding: 0 16px;
+                font-size: 15px;
+                font-weight: 800;
+            }
+            QPushButton#globalAlertBtn:hover { background: #c9e8eb; }
+            QPushButton#globalAlertBtn[state="active"] {
+                background: #fef3c7;
+                color: #b45309;
+            }
+            QPushButton#globalAlertBtn[state="active"]:hover { background: #fde68a; }
+            QPushButton#globalWifiBtn {
+                background: #eef6f7;
+                color: #0f5f6b;
+                border: none;
+                border-radius: 18px;
+                min-height: 38px;
+                padding: 0 14px;
+                font-size: 14px;
+                font-weight: 800;
+            }
+            QPushButton#globalWifiBtn:hover { background: #d9eef1; }
+            QDialog {
+                background: #f8fafc;
+                color: #111827;
+            }
+            QPushButton#wifiBackBtn {
+                background: #eef2f7;
+                color: #111827;
+                border: none;
+                border-radius: 8px;
+                font-size: 26px;
+                font-weight: 400;
+                padding: 0;
+            }
+            QLabel#wifiTitle {
+                color: #111827;
+                font-size: 22px;
+                font-weight: 500;
+            }
+            QPushButton#wifiToggleBtn {
+                background: #0a7bd3;
+                color: #ffffff;
+                border: none;
+                border-radius: 20px;
+                min-width: 68px;
+                min-height: 38px;
+                padding: 0 14px;
+                font-size: 14px;
+                font-weight: 800;
+            }
+            QPushButton#wifiToggleBtn:!checked {
+                background: #cbd5e1;
+                color: #334155;
+            }
+            QScrollArea#wifiListScroll {
+                background: #ffffff;
+                border-top: 1px solid #e5e7eb;
+                border-bottom: 1px solid #e5e7eb;
+            }
+            QFrame#wifiNetworkRow, QFrame#wifiNetworkRowActive {
+                background: #ffffff;
+                border-bottom: 1px solid #e5e7eb;
+            }
+            QFrame#wifiNetworkRowActive {
+                border-left: 5px solid #0a7bd3;
+            }
+            QLabel#wifiNetworkName {
+                color: #111827;
+                font-size: 20px;
+                font-weight: 500;
+            }
+            QLabel#wifiNetworkDetail {
+                color: #6b7280;
+                font-size: 16px;
+            }
+            QLabel#wifiLoading {
+                color: #6b7280;
+                font-size: 18px;
+                padding: 40px;
+            }
+            QPushButton#wifiConnectBtn, QPushButton#wifiDisconnectBtn {
+                background: #ffffff;
+                color: #111827;
+                border: 1px solid #d1d5db;
+                border-radius: 8px;
+                min-width: 116px;
+                padding: 8px 16px;
+                font-size: 16px;
+                font-weight: 500;
+            }
+            QPushButton#wifiConnectBtn {
+                background: #0b7285;
+                color: #ffffff;
+                border: none;
+            }
+            QPushButton#wifiTextBtn {
+                background: transparent;
+                color: #6b7280;
+                border: none;
+                text-align: left;
+                font-size: 15px;
+                font-weight: 500;
+            }
+            QPushButton#wifiIconBtn {
+                background: transparent;
+                color: #111827;
+                border: 1px solid #d1d5db;
+                border-radius: 18px;
+                min-width: 88px;
+                min-height: 36px;
+                font-size: 15px;
+                font-weight: 600;
+            }
             QFrame#sidebar {
                 background: #101b3a;
                 border-top-right-radius: 14px;
@@ -2710,6 +4450,10 @@ class AquaponicsQtWindow(QMainWindow):
                 min-height: 36px;
                 font-weight: 700;
             }
+            QPushButton#navSubBtn {
+                text-align: left;
+                padding-left: 14px;
+            }
             QPushButton#quickNavBtn {
                 text-align: center;
                 font-size: 18px;
@@ -2734,6 +4478,32 @@ class AquaponicsQtWindow(QMainWindow):
             QLabel#cardUnit { color: #627d98; font-size: 14px; }
             QLabel#cardStatus { color: #334e68; font-size: 13px; }
             QLabel#cardHint { color: #0b7285; font-size: 12px; }
+            QStackedWidget#statusStack {
+                background: #ffffff;
+                border: none;
+            }
+            QScrollArea#statusScroll {
+                background: #ffffff;
+                border: none;
+            }
+            QScrollArea#statusScroll QWidget {
+                background: #ffffff;
+            }
+            QLabel#statusPageLabel {
+                color: #102a43;
+                font-size: 15px;
+                font-weight: 800;
+            }
+            QLabel#statusTitle {
+                color: #486581;
+                font-size: 14px;
+                font-weight: 700;
+            }
+            QLabel#statusValue {
+                color: #102a43;
+                font-size: 14px;
+                font-weight: 600;
+            }
             QFrame#relayTile { border: 1px solid #d9e2ec; border-radius: 10px; background: #f9fbfc; }
             QLabel#relayChannel { font-size: 15px; font-weight: 700; color: #102a43; }
             QLabel#relayStatusOff { font-size: 14px; color: #9f1239; font-weight: 700; }
@@ -2749,9 +4519,91 @@ class AquaponicsQtWindow(QMainWindow):
             }
             QPushButton:checked { background-color: #0f5f6b; }
             QPushButton:pressed { background-color: #0f5f6b; }
+            QPushButton#warningBtn {
+                background-color: #b45309;
+            }
+            QPushButton#warningBtn:hover {
+                background-color: #92400e;
+            }
+            QPushButton#dangerBtn {
+                background-color: #b91c1c;
+            }
+            QPushButton#dangerBtn:hover {
+                background-color: #991b1b;
+            }
+            QPushButton#pagerBtn {
+                min-width: 34px;
+                min-height: 30px;
+                border-radius: 8px;
+                padding: 0;
+                background-color: #e6f4f6;
+                color: #0f5f6b;
+                font-size: 16px;
+                font-weight: 900;
+            }
+            QPushButton#pagerBtn:hover {
+                background-color: #c9e8eb;
+            }
+            QLabel#safetyPill {
+                background: #eef6f7;
+                color: #0f5f6b;
+                border: 1px solid #c9e8eb;
+                border-radius: 8px;
+                padding: 8px 10px;
+                font-size: 12px;
+                font-weight: 700;
+            }
+            QLabel#safetyTitle {
+                color: #334155;
+                font-size: 14px;
+                font-weight: 800;
+                margin-bottom: 2px;
+            }
+            QLabel#safetyPill[state="warn"] {
+                background: #fff7ed;
+                color: #b45309;
+                border-color: #fed7aa;
+            }
+            QFrame#alertSummaryCard {
+                background: #ffffff;
+                border: 1px solid #d9e2ec;
+                border-radius: 10px;
+            }
+            QLabel#alertSummaryTitle {
+                color: #486581;
+                font-size: 13px;
+                font-weight: 700;
+            }
+            QLabel#alertSummaryValue {
+                color: #102a43;
+                font-size: 28px;
+                font-weight: 800;
+            }
             QPlainTextEdit {
                 background: #0f172a; color: #e2e8f0; border-radius: 8px;
                 font-family: "Consolas"; font-size: 12px;
+            }
+            QPlainTextEdit#alertView {
+                background: #ffffff;
+                color: #102a43;
+                border: 1px solid #d9e2ec;
+                border-radius: 10px;
+                font-family: "Consolas";
+                font-size: 13px;
+            }
+            QLabel#homeAlertHint {
+                color: #334155;
+                font-size: 13px;
+                font-weight: 700;
+            }
+            QPlainTextEdit#homeAlertView {
+                background: #ffffff;
+                color: #111827;
+                border: 1px solid #d9e2ec;
+                border-radius: 10px;
+                font-family: "Noto Sans CJK SC";
+                font-size: 13px;
+                padding: 8px;
             }
             QPlainTextEdit#aiChatView {
                 background: #ffffff;
@@ -2800,6 +4652,68 @@ class AquaponicsQtWindow(QMainWindow):
                 min-height: 48px;
                 border-radius: 18px;
             }
+            QFrame#aiKeyboardPanel {
+                background: #eef6f7;
+                border: 1px solid #c9e8eb;
+                border-radius: 12px;
+            }
+            QFrame#aiCandidateBar {
+                background: #ffffff;
+                border: 1px solid #cbd5e1;
+                border-radius: 8px;
+            }
+            QLabel#aiCandidatePinyin {
+                color: #64748b;
+                font-size: 14px;
+                font-weight: 700;
+                padding: 6px 8px;
+            }
+            QPushButton#aiCandidateBtn {
+                background: transparent;
+                color: #102a43;
+                border: none;
+                border-radius: 6px;
+                font-size: 15px;
+                font-weight: 600;
+                min-height: 34px;
+                padding: 6px 12px;
+                text-align: left;
+            }
+            QPushButton#aiCandidateBtn:hover, QPushButton#aiCandidateBtn:pressed {
+                background: #dbeafe;
+                color: #0f5f6b;
+            }
+            QPushButton#aiCandidateNavBtn {
+                background: #eef6f7;
+                color: #0f5f6b;
+                border: 1px solid #c9e8eb;
+                border-radius: 8px;
+                min-height: 34px;
+                padding: 6px 10px;
+                font-size: 14px;
+                font-weight: 800;
+            }
+            QPushButton#aiKeyBtn {
+                background: #ffffff;
+                color: #102a43;
+                border: 1px solid #cbd5e1;
+                border-radius: 10px;
+                font-size: 17px;
+                font-weight: 800;
+                padding: 0;
+            }
+            QPushButton#aiKeyWide {
+                background: #ffffff;
+                color: #102a43;
+                border: 1px solid #cbd5e1;
+                border-radius: 10px;
+                font-size: 16px;
+                font-weight: 800;
+                padding: 0 10px;
+            }
+            QPushButton#aiKeyBtn:pressed, QPushButton#aiKeyWide:pressed {
+                background: #dbeafe;
+            }
             """
         )
 
@@ -2829,6 +4743,7 @@ class AquaponicsQtWindow(QMainWindow):
     def append_log(self, text):
         line = f"[{datetime.now().strftime('%H:%M:%S')}] {text}"
         self.full_log_view.appendPlainText(line)
+        self.capture_alert_event(text)
         if ("失败" in text) or ("错误" in text) or ("告警" in text):
             if ("初始化失败" in text) or ("读取失败" in text):
                 return
@@ -2837,18 +4752,84 @@ class AquaponicsQtWindow(QMainWindow):
                 self.warned_alert_keys.add(key)
                 QMessageBox.warning(self, TXT["tip"], text)
 
+    def capture_alert_event(self, text):
+        category = None
+        severity = "info"
+        sensor_keys = ("传感器", "读取失败", "水位", "水温", "流速")
+        comm_keys = ("继电器", "Modbus", "485", "串口", "通信")
+        if any(key in text for key in sensor_keys) and any(key in text for key in ("失败", "错误", "告警")):
+            category = TXT["sensor_anomaly"]
+            severity = "warning"
+        if any(key in text for key in comm_keys) and any(key in text for key in ("失败", "错误", "未发现", "不存在")):
+            category = TXT["comm_anomaly"]
+            severity = "warning"
+        if "远程" in text and any(key in text for key in ("CH", "继电器", "命令", "控制", "全部")):
+            category = TXT["remote_control"]
+            severity = "info" if not any(key in text for key in ("失败", "错误", "阻止")) else "warning"
+        if category is None:
+            return
+        self.add_alert_event(category, severity, text)
+
+    def add_alert_event(self, category, severity, message):
+        event = {
+            "time": datetime.now().strftime("%H:%M:%S"),
+            "category": category,
+            "severity": severity,
+            "message": message,
+        }
+        self.alert_events.insert(0, event)
+        self.alert_events = self.alert_events[:120]
+        self.refresh_alert_center()
+
+    def refresh_alert_center(self):
+        if not hasattr(self, "alert_view") and not hasattr(self, "home_alert_view"):
+            return
+        active = sum(1 for e in self.alert_events if e["severity"] in {"warning", "critical"})
+        sensor = sum(1 for e in self.alert_events if e["category"] == TXT["sensor_anomaly"])
+        comm = sum(1 for e in self.alert_events if e["category"] == TXT["comm_anomaly"])
+        remote = sum(1 for e in self.alert_events if e["category"] == TXT["remote_control"])
+        if hasattr(self, "global_alert_btn"):
+            self.global_alert_btn.setText(TXT["alert_count"].format(active) if active else TXT["alert_none"])
+            self.global_alert_btn.setProperty("state", "active" if active else "ok")
+            self.global_alert_btn.style().unpolish(self.global_alert_btn)
+            self.global_alert_btn.style().polish(self.global_alert_btn)
+        if hasattr(self, "alert_active_label"):
+            self.alert_active_label.setText(str(active))
+            self.alert_sensor_label.setText(str(sensor))
+            self.alert_comm_label.setText(str(comm))
+            self.alert_remote_label.setText(str(remote))
+        if not self.alert_events:
+            if hasattr(self, "alert_view"):
+                self.alert_view.setPlainText(TXT["alert_empty"])
+            if hasattr(self, "home_alert_view"):
+                self.home_alert_view.setPlainText(TXT["alert_empty"])
+            return
+        lines = []
+        for event in self.alert_events:
+            tag = "!" if event["severity"] in {"warning", "critical"} else "i"
+            lines.append(f"[{event['time']}] [{tag}] {event['category']}  {event['message']}")
+        text = "\n".join(lines)
+        if hasattr(self, "alert_view"):
+            self.alert_view.setPlainText(text)
+        if hasattr(self, "home_alert_view"):
+            self.home_alert_view.setPlainText("\n".join(lines[:8]))
+
     def ask_ai_text(self):
+        if self.ai_input_language == "zh" and self.ai_pinyin_buffer:
+            candidates = self._pinyin_candidates(self.ai_pinyin_buffer)
+            self._commit_ai_candidate(candidates[0] if candidates else self._convert_pinyin_buffer(self.ai_pinyin_buffer))
         question = self.ai_question_edit.text().strip()
         if not question:
             self.add_ai_message("assistant", TXT["ai_answer_empty"])
             return
+        self._learn_words_from_text(question)
         if self.llm_provider is None:
             self.add_ai_message("assistant", TXT["ai_answer_no_provider"])
             return
         include_camera = self.ai_camera_btn.isChecked()
         enable_search = self.ai_search_btn.isChecked() and not include_camera
         self.ai_send_btn.setEnabled(False)
-        self.ai_question_edit.clear()
+        self.clear_ai_question_text()
         self.add_ai_message("user", question)
         self.ai_pending_label = self.add_ai_message("assistant", TXT["ai_answer_wait"])
         self.append_log(f"AI文字提问：{question}")
@@ -2860,7 +4841,8 @@ class AquaponicsQtWindow(QMainWindow):
                     image_path = self.capture_camera_snapshot_for_ai()
                 answer = self.llm_provider.chat(question, image_path=image_path, enable_search=enable_search)
                 if not answer:
-                    raise RuntimeError("API未返回有效内容")
+                    detail = getattr(self.llm_provider, "last_error", "") or "API未返回有效内容"
+                    raise RuntimeError(detail)
                 self.ai_answer_ready.emit(question, answer)
             except Exception as exc:
                 self.ai_answer_error.emit(str(exc))
@@ -2936,6 +4918,7 @@ class AquaponicsQtWindow(QMainWindow):
             self.ports_label.setText(f"{TXT['ports']} {LEVEL_PORT or '--'}, {TEMP_PORT or '--'}, {RELAY_PORT or '--'}")
         self.refresh_relay_labels()
         self.refresh_monitor_buttons()
+        self.refresh_safety_labels()
 
     def start_monitor(self):
         if self.monitoring:
@@ -2996,6 +4979,7 @@ class AquaponicsQtWindow(QMainWindow):
             self.total_flow_card.status.setText(TXT["acc"])
 
         self.footer_info.setText(TXT["last_update"] + data["ts_text"])
+        self.refresh_safety_labels()
         if self.stack.currentIndex() == PAGE_TREND:
             self.refresh_trend_chart()
 
@@ -3026,6 +5010,71 @@ class AquaponicsQtWindow(QMainWindow):
         if hasattr(self, "btn_stop"):
             self.btn_stop.setEnabled(self.monitoring)
 
+    def refresh_safety_labels(self):
+        if not hasattr(self, "safety_low_level"):
+            return
+        level = self.latest_data.get("level")
+        if level is None:
+            low_level_text = f"{TXT['low_level_pump_lock']}：{TXT['enabled']}（等待水位）"
+            level_ok = True
+        else:
+            level_ok = float(level) >= MIN_PUMP_LEVEL
+            low_level_text = f"{TXT['low_level_pump_lock']}：{'正常' if level_ok else TXT['blocked']} ({float(level):.2f}/{MIN_PUMP_LEVEL:.2f})"
+        self.safety_low_level.setText(low_level_text)
+        self.safety_low_level.setProperty("state", "ok" if level_ok else "warn")
+        self.safety_flow_stop.setText(f"{TXT['no_flow_stop']}：{TXT['enabled']}")
+        self.safety_flow_stop.setProperty("state", "ok")
+        self.safety_remote_confirm.setText(f"{TXT['remote_second_confirm']}：{TXT['enabled']}")
+        self.safety_remote_confirm.setProperty("state", "ok")
+        for label in [self.safety_low_level, self.safety_flow_stop, self.safety_remote_confirm]:
+            label.style().unpolish(label)
+            label.style().polish(label)
+
+    def _is_pump_channel(self, channel):
+        return int(channel) == PUMP_RELAY_CHANNEL
+
+    def _pump_locked_by_level(self):
+        level = self.latest_data.get("level")
+        if level is None:
+            return False
+        try:
+            return float(level) < MIN_PUMP_LEVEL
+        except Exception:
+            return False
+
+    def _can_turn_relay_on(self, channel):
+        if not self._is_pump_channel(channel):
+            return True, ""
+        level = self.latest_data.get("level")
+        if level is None:
+            return True, ""
+        try:
+            if float(level) < MIN_PUMP_LEVEL:
+                return False, f"{TXT['low_level_pump_lock']}：当前水位 {float(level):.2f} 低于阈值 {MIN_PUMP_LEVEL:.2f}"
+        except Exception:
+            return True, ""
+        return True, ""
+
+    def one_key_pump(self):
+        self.set_relay(PUMP_RELAY_CHANNEL, True)
+
+    def one_key_aerator(self):
+        self.set_relay(AERATOR_RELAY_CHANNEL, True)
+
+    def emergency_stop(self):
+        self.all_relays_off()
+        self.stop_monitor()
+        self.append_log("紧急停机：已关闭全部继电器并停止采集")
+
+    def initialize_all_devices(self):
+        was_monitoring = self.monitoring
+        self.stop_monitor()
+        self.append_log("开始初始化所有设备")
+        self._init_devices()
+        if was_monitoring:
+            self.start_monitor()
+        self.append_log("初始化所有设备完成")
+
     def set_relay(self, channel, state, source="local", show_errors=True):
         if self.relay is None:
             if show_errors:
@@ -3033,12 +5082,24 @@ class AquaponicsQtWindow(QMainWindow):
             if channel in self.relay_tiles:
                 self.relay_tiles[channel].switch.setChecked(self.relay_states[channel])
             return
+        if state:
+            allowed, reason = self._can_turn_relay_on(channel)
+            if not allowed:
+                self.append_log(f"{'远程' if source == 'remote' else ''}CH{channel} {TXT['blocked']}：{reason}")
+                self.add_alert_event(TXT["sensor_anomaly"], "warning", reason)
+                if channel in self.relay_tiles:
+                    self.relay_tiles[channel].switch.setChecked(self.relay_states[channel])
+                if show_errors:
+                    QMessageBox.warning(self, TXT["safety_interlock"], reason)
+                self.refresh_safety_labels()
+                return
         try:
             relay_set(self.relay, channel, state)
             self.relay_states[channel] = state
             self.refresh_relay_labels()
             prefix = "远程" if source == "remote" else ""
             self.append_log(f"{prefix}CH{channel} {TXT['on'] if state else TXT['off']}")
+            self.refresh_safety_labels()
         except Exception as exc:
             if channel in self.relay_tiles:
                 self.relay_tiles[channel].switch.setChecked(self.relay_states[channel])
@@ -3059,6 +5120,7 @@ class AquaponicsQtWindow(QMainWindow):
             except Exception:
                 failed.append(ch)
         self.refresh_relay_labels()
+        self.refresh_safety_labels()
         if failed:
             self.append_log(f"{TXT['part_fail']}：{failed}")
             if show_errors:
@@ -3317,6 +5379,9 @@ class AquaponicsQtWindow(QMainWindow):
         self.mem_used_val.setText(f"{mem_used} / {mem_free}")
         self.mem_free_val.setText(f"{disk_used} / {disk_free}")
         self.camera_status_val.setText(self._get_camera_status())
+        if hasattr(self, "global_wifi_btn"):
+            ssid = self._get_wifi_name()
+            self.global_wifi_btn.setText(ssid[:10] + "..." if len(ssid) > 12 else (ssid if ssid not in ("--", TXT["unknown"]) else "WiFi"))
 
     def _get_network_status(self):
         state = TXT["disconnected"]
@@ -3439,7 +5504,27 @@ class AquaponicsQtWindow(QMainWindow):
             pass
         return TXT["disconnected"]
 
+    def confirm_close(self):
+        box = QMessageBox(self)
+        box.setWindowTitle(TXT["tip"])
+        box.setText(TXT["close_confirm"])
+        yes_btn = box.addButton("\u786e\u8ba4\u5173\u95ed", QMessageBox.YesRole)
+        no_btn = box.addButton("\u53d6\u6d88", QMessageBox.NoRole)
+        box.setDefaultButton(no_btn)
+        box.exec_()
+        return box.clickedButton() == yes_btn
+
+    def request_close(self):
+        if self.confirm_close():
+            self._close_confirmed = True
+            self.close()
+
     def closeEvent(self, event):
+        if not getattr(self, "_close_confirmed", False):
+            if not self.confirm_close():
+                event.ignore()
+                return
+            self._close_confirmed = True
         self.voice_controller.stop()
         if self.remote_api is not None:
             self.remote_api.stop()

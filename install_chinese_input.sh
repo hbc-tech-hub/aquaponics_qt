@@ -16,7 +16,10 @@ fi
 
 echo "[2/4] Installing Fcitx5 Chinese input method..."
 sudo apt update
-sudo apt install -y fcitx5 fcitx5-chinese-addons fcitx5-frontend-gtk3 fcitx5-frontend-qt5 im-config
+sudo apt install -y \
+  fcitx5 fcitx5-chinese-addons fcitx5-frontend-gtk3 fcitx5-frontend-qt5 im-config \
+  ibus ibus-libpinyin \
+  matchbox-keyboard
 
 echo "[3/4] Configuring environment..."
 im-config -n fcitx5 || true
